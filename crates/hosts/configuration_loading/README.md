@@ -52,9 +52,8 @@ from the configuration file.
 A program with a `/` starts from the configuration file. The host looks for a bare name in
 `node_modules/.bin` next to the file and in its parents, then in `PATH`. `tsconfig` defaults to
 the `tsconfig.json` next to the file, if there is one. `processes` of `typescript.check` sets the
-number of checker processes that share the documents. By default the check adds a process only
-where it would check for as long as it takes to open the project. It uses at most one per 50
-documents and at most 2, since each holds the whole program in memory.
+number of threads that share the documents. They ask one checker process, which holds a copy
+of the project's types for each. By default the check uses one thread per 100 documents and at most 2.
 
 ## Settings and functions
 

@@ -68,7 +68,7 @@ every task, the checks included.
 
 The check tasks share the type checker that `typescript.check` names: TypeScript 7.1's `tsc` or
 any product with its API, such as `tsrs`. rsvelte starts it with
-`--api --cwd <dir> --runExternalCode` and asks it for diagnostics. The CLI looks for a bare name
+`--api --async --cwd <dir> --runExternalCode` and asks it for diagnostics. The CLI looks for a bare name
 such as `tsrs` in the project's `node_modules/.bin`, then in `PATH`. Without `command`, it runs
 the first of `tsrs`, `@typescript/native-preview` and `typescript` that the project installs.
 It starts the package's native executable directly, as the package's script finds it; for

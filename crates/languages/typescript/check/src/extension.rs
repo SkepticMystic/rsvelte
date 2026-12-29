@@ -92,7 +92,7 @@ struct Options {
     command: Option<Vec<String>>,
     /// The project's tsconfig.json; by default `tsconfig.json` next to the options, if any.
     tsconfig: Option<PathBuf>,
-    /// How many checker processes share the documents; see [`Tsc::processes`].
+    /// How many threads share the documents; see [`Tsc::processes`].
     processes: Option<NonZeroUsize>,
 }
 
