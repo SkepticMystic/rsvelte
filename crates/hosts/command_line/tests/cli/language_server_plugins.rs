@@ -6,7 +6,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::language_server::{Client, uri};
-use crate::language_server_typecheck::{project, published};
+use crate::language_server_typecheck::{project, published, published_without};
 use crate::{Scratch, language_server_typescript};
 
 const APP: &str = concat!(
@@ -204,6 +204,7 @@ fn the_problems_of_a_part_that_is_off_are_not_shown() {
     client.open(&root.join("src/App.svelte"), WRONG);
     let has = |codes: &[String], code: &str| codes.iter().any(|c| c == code);
     let all = published(&mut client, &app, |d| has(&codes(d), "2322"));
+    published(&mut client, &other, |d| has(&codes(d), "2322"));
     let shown = codes(&all);
     assert!(has(&shown, "a11y_missing_attribute"), "{shown:?}");
     assert!(has(&shown, "unknownProperties"), "{shown:?}");
@@ -230,8 +231,8 @@ fn the_problems_of_a_part_that_is_off_are_not_shown() {
     }
     // The switches are a component's, so a script keeps its errors.
     change(&mut client, &json!({ "typescript": { "enable": false } }));
-    published(&mut client, &app, |d| !has(&codes(d), "2322"));
-    published(&mut client, &other, |d| has(&codes(d), "2322"));
+    // Files that lose every error come first, so the script's are not taken away later.
+    published_without(&mut client, &app, &other, |d| !has(&codes(d), "2322"));
     let level =
         |level| json!({ "svelte": { "compilerWarnings": { "a11y_missing_attribute": level } } });
     change(&mut client, &level("error"));

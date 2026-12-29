@@ -3,7 +3,7 @@
 //! errors of every file of it, as `rsvelte typecheck` prints them. Each check reads the disk again,
 //! so nothing has to notice what changed there; only the checker's process stays.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -41,8 +41,8 @@ struct State {
     folders: Mutex<Vec<Folder>>,
     /// The editor's text of each open document, by the document's real path, with its URI.
     open: Mutex<HashMap<PathBuf, (Uri, String)>>,
-    /// The files that have errors in the editor now.
-    shown: Mutex<HashSet<Uri>>,
+    /// The errors of each file that has any in the editor now.
+    shown: Mutex<HashMap<Uri, Vec<Diagnostic>>>,
     changed: Notify,
     /// The editor asked the server to shut down, so no check is wanted.
     stopped: AtomicBool,
@@ -55,6 +55,12 @@ impl TypeCheck {
             state: Arc::default(),
             plugins,
         }
+    }
+
+    /// Has the next check publish every error again: an editor may drop those of a file with a
+    /// document that opens or closes, also under another spelling of its URI.
+    fn show_again(&self) {
+        (lock(&self.state.shown).values_mut()).for_each(Vec::clear);
     }
 
     fn edited(&self, uri: &Uri, text: Option<String>) {
@@ -115,6 +121,7 @@ impl LanguageServer for TypeCheck {
         &self,
         DidOpenTextDocumentParams { text_document }: DidOpenTextDocumentParams,
     ) {
+        self.show_again();
         self.edited(&text_document.uri, Some(text_document.text));
     }
 
@@ -144,6 +151,7 @@ impl LanguageServer for TypeCheck {
         &self,
         DidCloseTextDocumentParams { text_document }: DidCloseTextDocumentParams,
     ) {
+        self.show_again();
         // The file's text on the disk counts again.
         self.edited(&text_document.uri, None);
     }
@@ -196,19 +204,28 @@ async fn check_on_change(client: Client, state: Arc<State>, mut plugins: Current
                 }
             }
         }
-        let cleared: Vec<Uri> = (lock(&state.shown).iter())
-            .filter(|uri| !now.contains_key(*uri))
-            .cloned()
-            .collect();
-        *lock(&state.shown) = now.keys().cloned().collect();
-        for uri in cleared {
-            client.publish_diagnostics(uri, Vec::new(), None).await;
-        }
-        // In the same order each time, so an editor's list does not shuffle.
-        let mut now: Vec<_> = now.into_iter().collect();
-        now.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
-        for (uri, diagnostics) in now {
-            client.publish_diagnostics(uri, diagnostics, None).await;
+        let changes = {
+            let mut shown = lock(&state.shown);
+            let cleared: Vec<_> = (shown.keys())
+                .filter(|uri| !now.contains_key(*uri))
+                .map(|uri| (uri.clone(), Vec::new()))
+                .collect();
+            // The editor still has those that are the same, which are most of a large project's.
+            let changed: Vec<_> = (now.iter())
+                .filter(|(uri, found)| shown.get(*uri) != Some(found))
+                .map(|(uri, found)| (uri.clone(), found.clone()))
+                .collect();
+            *shown = now;
+            drop(shown);
+            [cleared, changed]
+        };
+        // The cleared first, since an editor may show two spellings of a file's URI in one place.
+        for mut files in changes {
+            // In the same order each time, so an editor's list does not shuffle.
+            files.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+            for (uri, diagnostics) in files {
+                client.publish_diagnostics(uri, diagnostics, None).await;
+            }
         }
     }
 }
