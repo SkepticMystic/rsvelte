@@ -1,0 +1,97 @@
+== css-sibling-all 500
+total 82.4M -> 296.8M x3.60
+   excess   27.0M ( 9.1%) 13.5->54.1M rsvelte_stylesheet_semantic::matcher::compound::<rsvelte_svelte_semantic::analyze::stylesheet::El>
+   excess   21.5M ( 7.2%) 10.7->43.0M rsvelte_stylesheet_semantic::matcher::match_from::<rsvelte_svelte_semantic::analyze::stylesheet::El, rsvelte_svelte_semantic::analyze::stylesheet::analyze::{closure#0}::{
+   excess   19.0M ( 6.4%) 9.5->38.0M rsvelte_stylesheet_semantic::matcher::mark::<rsvelte_svelte_semantic::analyze::stylesheet::El, rsvelte_svelte_semantic::analyze::stylesheet::analyze::{closure#0}::{closur
+   excess   15.0M ( 5.1%) 7.5->30.1M <core::iter::sources::from_fn::FromFn<<rsvelte_svelte_semantic::analyze::stylesheet::topology::Topology>::siblings::{closure#0}> as core::iter::traits::iterator::Iterator
+   excess    9.5M ( 3.2%) 4.8->19.0M <rsvelte_svelte_semantic::analyze::stylesheet::El as rsvelte_stylesheet_semantic::matcher::Element>::tag_name
+   excess    8.5M ( 2.9%) 4.3->17.0M <rsvelte_stylesheet_syntax::syntax_tree::StyleSheet>::text
+   excess    8.0M ( 2.7%) 4.0->16.0M rsvelte_stylesheet_semantic::matcher::global::is_global
+== css-sibling-each 500
+total 206.1M -> 759.5M x3.68
+   excess   77.0M (10.1%) 38.6->154.3M <core::iter::sources::from_fn::FromFn<<rsvelte_svelte_semantic::analyze::stylesheet::topology::Topology>::siblings::{closure#0}> as core::iter::traits::iterator::Iterator
+   excess   54.0M ( 7.1%) 27.1->108.1M rsvelte_stylesheet_semantic::matcher::compound::<rsvelte_svelte_semantic::analyze::stylesheet::El>
+   excess   43.0M ( 5.7%) 21.5->86.0M rsvelte_stylesheet_semantic::matcher::match_from::<rsvelte_svelte_semantic::analyze::stylesheet::El, rsvelte_svelte_semantic::analyze::stylesheet::analyze::{closure#0}::{
+   excess   38.0M ( 5.0%) 19.0->76.1M rsvelte_stylesheet_semantic::matcher::mark::<rsvelte_svelte_semantic::analyze::stylesheet::El, rsvelte_svelte_semantic::analyze::stylesheet::analyze::{closure#0}::{closur
+   excess   36.0M ( 4.7%) 17.9->71.7M <rsvelte_svelte_semantic::visited::Visited>::insert
+   excess   19.0M ( 2.5%) 9.5->38.0M <rsvelte_svelte_semantic::analyze::stylesheet::El as rsvelte_stylesheet_semantic::matcher::Element>::tag_name
+   excess   17.0M ( 2.2%) 8.5->34.0M <rsvelte_stylesheet_syntax::syntax_tree::StyleSheet>::text
+== css-has-nested 500
+total 109.3M -> 416.5M x3.81
+   excess   32.0M ( 7.7%) 16.1->64.2M rsvelte_stylesheet_semantic::matcher::global::is_global
+   excess   19.0M ( 4.6%) 9.6->38.1M <core::iter::sources::from_fn::FromFn<<rsvelte_svelte_semantic::analyze::stylesheet::relations::Relations>::transitive::{closure#1}> as core::iter::traits::iterator::Iter
+   excess   19.0M ( 4.6%) 9.5->38.1M <rsvelte_svelte_semantic::analyze::stylesheet::El as rsvelte_stylesheet_semantic::matcher::Element>::tag_name
+   excess   18.2M ( 4.4%) 9.2->36.6M rsvelte_stylesheet_semantic::matcher::compound::<rsvelte_svelte_semantic::analyze::stylesheet::El>'2
+   excess   18.2M ( 4.4%) 9.3->36.8M rsvelte_stylesheet_semantic::matcher::compound::<rsvelte_svelte_semantic::analyze::stylesheet::El>
+   excess   17.0M ( 4.1%) 8.6->34.1M <rsvelte_stylesheet_syntax::syntax_tree::StyleSheet>::text
+   excess   14.8M ( 3.5%) 7.4->29.6M rsvelte_stylesheet_semantic::matcher::match_from::<rsvelte_svelte_semantic::analyze::stylesheet::El, rsvelte_svelte_semantic::analyze::stylesheet::analyze::{closure#0}::{
+== css-nested-desc 500
+total 89.1M -> 335.4M x3.77
+   excess   35.5M (10.6%) 17.9->71.3M rsvelte_stylesheet_semantic::matcher::compound::<rsvelte_svelte_semantic::analyze::stylesheet::El>
+   excess   21.5M ( 6.4%) 10.8->43.0M rsvelte_stylesheet_semantic::matcher::match_from::<rsvelte_svelte_semantic::analyze::stylesheet::El, rsvelte_svelte_semantic::analyze::stylesheet::analyze::{closure#0}::{
+   excess   19.0M ( 5.7%) 9.6->38.1M rsvelte_stylesheet_semantic::matcher::mark::<rsvelte_svelte_semantic::analyze::stylesheet::El, rsvelte_svelte_semantic::analyze::stylesheet::analyze::{closure#0}::{closur
+   excess   10.2M ( 3.1%) 5.3->20.9M <rsvelte_svelte_semantic::warnings::template::Template>::checks
+   excess    9.5M ( 2.8%) 4.8->19.1M <core::iter::sources::from_fn::FromFn<<rsvelte_svelte_semantic::analyze::stylesheet::relations::Relations>::transitive::{closure#1}> as core::iter::traits::iterator::Iter
+   excess    9.5M ( 2.8%) 4.8->19.1M <rsvelte_svelte_semantic::analyze::stylesheet::El as rsvelte_stylesheet_semantic::matcher::Element>::tag_name
+   excess    8.8M ( 2.6%) 4.4->17.5M rsvelte_svelte_semantic::markup_tree::invalid_with_ancestor
+== css-keyframes 500
+total 23.4M -> 69.3M x2.96
+   excess   23.1M (33.4%) 11.5->46.2M rsvelte_stylesheet_compile::scope::map::json::{closure#1}
+== const-tags-chain 500
+total 115.7M -> 421.4M x3.64
+   excess   53.0M (12.6%) 26.5->106.0M <rsvelte_svelte_semantic::evaluate::Evaluator>::eval_into'2
+   excess   32.5M ( 7.7%) 16.3->65.1M <rsvelte_svelte_semantic::evaluate::values::Values>::add
+   excess   23.0M ( 5.5%) 11.6->46.1M <rsvelte_svelte_semantic::evaluate::Evaluator>::identifier'2
+   excess   13.2M ( 3.1%) 6.6->26.5M <rsvelte_svelte_semantic::evaluate::values::Values>::is_string
+   excess   12.2M ( 2.9%) 6.2->24.7M rsvelte_svelte_semantic::resolve::classify::initializer
+   excess    9.0M ( 2.1%) 4.2->17.3M <rsvelte_svelte_semantic::visited::Visited>::insert
+== class-private-fields 500
+total 32.7M -> 84.8M x2.59
+   excess   11.0M (13.0%) 4.0->19.0M __memcmp_avx2_movbe
+   excess    5.5M ( 6.4%) 2.7->10.8M <oxc_semantic::builder::SemanticBuilder as oxc_ast_visit::generated::visit::Visit>::visit_private_identifier
+   excess    4.2M ( 5.0%) 2.0->8.1M <oxc_semantic::class::table::ClassTable>::get_element_ids
+== class-fields 500
+total 22.3M -> 59.7M x2.68
+   excess   11.0M (18.5%) 3.9->18.9M __memcmp_avx2_movbe
+   excess    5.4M ( 9.0%) 2.5->10.4M rsvelte_svelte_compile::lower::class_fields::class_fields
+== slots 500
+total 35.9M -> 90.6M x2.52
+   excess   11.7M (13.0%) 5.9->23.6M <rsvelte_svelte_semantic::warnings::found::Found>::finish
+   excess    5.5M ( 6.1%) 2.1->9.7M __memcmp_avx2_movbe
+   excess    2.7M ( 3.0%) 1.2->5.1M <rsvelte_svelte_compile::render_plan::RenderPlan>::nodes_region
+== await 500
+total 63.8M -> 126.3M x1.98
+== snippets-nested 500
+total 25.2M -> 61.8M x2.45
+   excess   11.2M (18.2%) 6.0->23.3M <core::iter::adapters::filter_map::FilterMap<core::iter::adapters::copied::Copied<core::slice::iter::Iter<oxc_sourcemap::token::Token>>, rsvelte_typescript_compile::print
+   excess    1.4M ( 2.3%) 0.9->3.2M <oxc_codegen::sourcemap_builder::SourcemapBuilder>::update_generated_line_and_column
+== nested-fns 500
+total 14.0M -> 37.8M x2.70
+   excess    8.5M (22.5%) 4.6->17.7M <core::iter::adapters::filter_map::FilterMap<core::iter::adapters::copied::Copied<core::slice::iter::Iter<oxc_sourcemap::token::Token>>, rsvelte_typescript_compile::print
+   excess    1.3M ( 3.5%) 0.9->3.1M __memcpy_avx_unaligned_erms
+   excess    0.9M ( 2.5%) 0.7->2.3M <oxc_codegen::sourcemap_builder::SourcemapBuilder>::update_generated_line_and_column
+== nested 500
+total 18.2M -> 57.0M x3.13
+   excess   10.3M (18.0%) 5.3->20.8M <rsvelte_svelte_semantic::warnings::template::Template>::checks
+   excess    8.7M (15.4%) 4.3->17.4M rsvelte_svelte_semantic::markup_tree::invalid_with_ancestor
+   excess    2.8M ( 4.8%) 1.4->5.5M rsvelte_svelte_semantic::markup_tree::rule
+== nested-dyn 500
+total 38.9M -> 122.6M x3.15
+   excess   24.4M (19.9%) 7.4->39.3M __memcpy_avx_unaligned_erms
+   excess   10.3M ( 8.4%) 5.4->21.1M <rsvelte_svelte_semantic::warnings::template::Template>::checks
+   excess    8.7M ( 7.1%) 4.3->17.4M rsvelte_svelte_semantic::markup_tree::invalid_with_ancestor
+   excess    2.8M ( 2.2%) 1.4->5.5M rsvelte_svelte_semantic::markup_tree::rule
+== each-nested 500
+total 40.8M -> 112.1M x2.74
+   excess   15.3M (13.6%) 8.9->33.0M <core::iter::adapters::filter_map::FilterMap<core::iter::adapters::copied::Copied<core::slice::iter::Iter<oxc_sourcemap::token::Token>>, rsvelte_typescript_compile::print
+   excess    7.5M ( 6.7%) 3.8->15.2M <oxc_semantic::builder::SemanticBuilder>::build_with_optional_host
+   excess    7.1M ( 6.3%) 3.6->14.2M <oxc_semantic::scoping::Scoping>::find_binding
+   excess    2.3M ( 2.1%) 1.6->5.5M <oxc_codegen::sourcemap_builder::SourcemapBuilder>::update_generated_line_and_column
+== if-nested 500
+total 54.5M -> 176.5M x3.24
+   excess   58.0M (32.9%) 30.5->119.0M <core::iter::adapters::filter_map::FilterMap<core::iter::adapters::copied::Copied<core::slice::iter::Iter<oxc_sourcemap::token::Token>>, rsvelte_typescript_compile::print
+   excess    9.4M ( 5.3%) 5.2->19.8M <oxc_codegen::sourcemap_builder::SourcemapBuilder>::update_generated_line_and_column
+== components-nested 500
+total 31.8M -> 97.5M x3.07
+   excess   30.5M (31.3%) 15.9->62.2M <core::iter::adapters::filter_map::FilterMap<core::iter::adapters::copied::Copied<core::slice::iter::Iter<oxc_sourcemap::token::Token>>, rsvelte_typescript_compile::print
+   excess    4.7M ( 4.8%) 2.6->9.9M <oxc_codegen::sourcemap_builder::SourcemapBuilder>::update_generated_line_and_column
