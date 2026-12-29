@@ -7,10 +7,10 @@ use oxc_allocator::Allocator;
 use oxc_ast::ast::{ExpressionStatement, Program};
 pub use oxc_codegen::Expansion;
 use oxc_codegen::{
-    Codegen, CodegenOptions, CommentOptions, DirectiveStatements, StatementExpansion,
+    Codegen, CodegenOptions, CodegenReturn, CommentOptions, DirectiveStatements, StatementExpansion,
 };
-use rsvelte_kernel::output::emitter::{Emitter, Mapping};
-use rsvelte_kernel::source::positions::{LineBreaks, LineIndex};
+use rsvelte_kernel::output::source_map::SourceMapWriter;
+use rsvelte_kernel::source::positions::{LineBreaks, LineCursor, LineIndex};
 
 mod comments;
 #[cfg(test)]
@@ -86,11 +86,7 @@ thread_local! {
 
 /// One buffer per thread grows once; each program gets a copy of exactly its output's length,
 /// which starts with `head`.
-fn printed<'a>(
-    codegen: Codegen<'a>,
-    program: &Program<'a>,
-    head: &[&str],
-) -> oxc_codegen::CodegenReturn<'a> {
+fn printed<'a>(codegen: Codegen<'a>, program: &Program<'a>, head: &[&str]) -> CodegenReturn<'a> {
     let buffer = BUFFER.with_borrow_mut(std::mem::take);
     let mut printed = codegen.with_buffer(buffer).build(program);
     let mut code = String::with_capacity(head_len(head) + printed.code.len());
@@ -142,139 +138,111 @@ fn options() -> CodegenOptions {
     }
 }
 
-/// [`print_with()`]; with `lines`, which indexes `program.source_text` by `\n`, also a point
-/// mapping wherever the printer maps a node back into the source.
-#[must_use]
-pub fn emit_with<'a>(
-    program: &Program<'a>,
-    lines: Option<&LineIndex>,
-    layout: Layout<'a>,
-) -> Emitter {
-    emit_after(&[], program, lines, layout)
+/// A printed program.
+#[derive(Debug)]
+pub struct Printed {
+    pub code: String,
+    /// The source map (version 3) of `code`, as JSON.
+    pub map: Option<String>,
 }
 
-/// [`emit_with()`], with the pieces of `head` written before the program and mapped nowhere.
+/// [`print_with()`] after the pieces of `head`, which map nowhere; with `source_name`, also the
+/// map to the source of that name, a segment wherever the printer maps a node back into it.
 #[must_use]
-pub fn emit_after<'a>(
+pub fn print_after<'a>(
     head: &[&str],
     program: &Program<'a>,
-    lines: Option<&LineIndex>,
+    source_name: Option<&str>,
     layout: Layout<'a>,
-) -> Emitter {
-    lines.map_or_else(
-        || Emitter {
-            out: printed(codegen(program, options(), layout), program, head).code,
-            ..Emitter::default()
-        },
-        |lines| print_mapped_with(head, program, lines, layout),
-    )
+) -> Printed {
+    let options = CodegenOptions {
+        source_map_path: source_name.map(Into::into),
+        // The corpus compares the map with esrap's, which maps only where printed nodes start or
+        // end.
+        source_map_nodes_only: source_name.is_some(),
+        ..options()
+    };
+    let printed = printed(codegen(program, options, layout), program, head);
+    let map = source_name.and_then(|name| source_map(head, &printed, program.source_text, name));
+    Printed {
+        code: printed.code,
+        map,
+    }
 }
 
 fn head_len(head: &[&str]) -> usize {
     head.iter().map(|piece| piece.len()).sum()
 }
 
-fn print_mapped_with<'a>(
+/// The JSON of the map in `printed`, which the printer made of the code after `head`. The printer
+/// counts each position from a byte offset of its text, so every one exists and none is checked.
+fn source_map(
     head: &[&str],
-    program: &Program<'a>,
-    lines: &LineIndex,
-    layout: Layout<'a>,
-) -> Emitter {
-    // The printer counts ECMAScript's line breaks, which differ from `\n` only at a lone CR, LS or
-    // PS.
-    let text = program.source_text;
-    // Single-character searches, which are fast; a pattern of several characters is not.
-    let other_breaks = text.contains('\u{2028}')
-        || text.contains('\u{2029}')
-        || (text.match_indices('\r')).any(|(i, _)| text.as_bytes().get(i + 1) != Some(&b'\n'));
-    let ecmascript;
-    let source = if other_breaks {
-        ecmascript = LineIndex::with_breaks(text, LineBreaks::Ecmascript);
-        &ecmascript
-    } else {
-        lines
-    };
-    // The corpus compares the map with esrap's, which maps only where printed nodes start or end.
-    let options = CodegenOptions {
-        source_map_path: Some("source".into()),
-        source_map_nodes_only: true,
-        ..options()
-    };
-    let printed = printed(codegen(program, options, layout), program, head);
-    let mut emitter = Emitter::default();
-    if let Some(map) = printed.map {
-        let start = head_len(head);
-        let mut generated = Cursor::new(&printed.code[start..]);
-        emitter.mappings = map
-            .get_tokens()
-            .filter_map(|token| {
-                Some(Mapping {
-                    generated: start as u32
-                        + generated.seek(token.get_dst_line(), token.get_dst_col())?,
-                    source_text: source.offset(token.get_src_line() + 1, token.get_src_col())?,
-                    len: 0,
-                })
-            })
-            .collect();
+    printed: &CodegenReturn<'_>,
+    source: &str,
+    source_name: &str,
+) -> Option<String> {
+    let map = printed.map.as_ref()?;
+    let (head, code) = printed.code.split_at(head_len(head));
+    let (head_line, head_column) = LineCursor::new(head, None).line_column(head.len() as u32);
+    let (generated, original) = (Newlines::new(code), Newlines::new(source));
+    // The compilers read a file without its byte order mark, so its first line counts from after
+    // it.
+    let mark = u32::from(source.starts_with('\u{feff}'));
+    // About eight bytes a segment, measured over the corpus.
+    let mut writer = SourceMapWriter::new(source_name, 8 * map.get_tokens().len());
+    for token in map.get_tokens() {
+        let mut to = generated.position(token.get_dst_line(), token.get_dst_col());
+        if to.0 == 0 {
+            to.1 += head_column;
+        }
+        let mut from = original.position(token.get_src_line(), token.get_src_col());
+        if from.0 == 0 {
+            from.1 = from.1.saturating_sub(mark);
+        }
+        // The cursor counts lines from 1.
+        writer.segment((to.0 + head_line - 1, to.1), from);
     }
-    emitter.out = printed.code;
-    emitter
+    Some(writer.finish())
 }
 
-/// The byte offsets of 0-based (line, UTF-16 column) positions met in increasing order, as the
-/// printer emits them: one pass over the text instead of an index of it.
-struct Cursor<'t> {
-    text: &'t str,
-    byte: usize,
-    line: u32,
-    column: u32,
+/// The lines of a text as the official map counts them, each ending in `\n`, by the printer's,
+/// which ECMAScript's other line terminators end too: a lone CR, LS and PS.
+struct Newlines {
+    /// The line and the UTF-16 column where each of the printer's lines starts; `None` when the
+    /// lines are the same.
+    starts: Option<Vec<(u32, u32)>>,
 }
 
-impl<'t> Cursor<'t> {
-    const fn new(text: &'t str) -> Self {
+impl Newlines {
+    fn new(text: &str) -> Self {
+        // Single-character searches, which are fast; a pattern of several characters is not.
+        let others = text.contains('\u{2028}')
+            || text.contains('\u{2029}')
+            || (text.match_indices('\r')).any(|(i, _)| text.as_bytes().get(i + 1) != Some(&b'\n'));
         Self {
-            text,
-            byte: 0,
-            line: 0,
-            column: 0,
+            starts: others.then(|| Self::starts(text)),
         }
     }
 
-    fn seek(&mut self, line: u32, column: u32) -> Option<u32> {
-        let bytes = self.text.as_bytes();
-        // The printer's line breaks: `\n`, `\r`, `\r\n`, LS and PS (E2 80 A8, E2 80 A9).
-        while self.line < line {
-            let at = self.byte
-                + (bytes[self.byte..].iter()).position(|&b| matches!(b, b'\n' | b'\r' | 0xE2))?;
-            self.byte = at + 1;
-            match bytes[at] {
-                b'\r' if bytes.get(at + 1) == Some(&b'\n') => self.byte += 1,
-                0xE2 if matches!(bytes.get(at + 1..at + 3), Some([0x80, 0xA8 | 0xA9])) => {
-                    self.byte += 2;
-                }
-                0xE2 => continue,
-                _ => {}
-            }
-            self.line += 1;
-            self.column = 0;
-        }
-        while self.line == line && self.column < column {
-            let b = *bytes.get(self.byte)?;
-            if b.is_ascii() {
-                if matches!(b, b'\n' | b'\r') {
-                    return None;
-                }
-                self.byte += 1;
-                self.column += 1;
-            } else {
-                let c = self.text[self.byte..].chars().next()?;
-                if matches!(c, '\u{2028}' | '\u{2029}') {
-                    return None;
-                }
-                self.byte += c.len_utf8();
-                self.column += c.len_utf16() as u32;
-            }
-        }
-        ((self.line, self.column) == (line, column)).then_some(self.byte as u32)
+    fn starts(text: &str) -> Vec<(u32, u32)> {
+        let index = LineIndex::with_breaks(text, LineBreaks::Ecmascript);
+        let mut newlines = LineCursor::new(text, None);
+        (1..=index.line_count() as u32)
+            .filter_map(|line| index.line_span(line))
+            .map(|span| {
+                let (line, column) = newlines.line_column(span.start_offset);
+                (line - 1, column)
+            })
+            .collect()
+    }
+
+    /// The line and column, from 0, of a line and column the printer counts in the same text, so
+    /// that its line is one of `starts`.
+    fn position(&self, line: u32, column: u32) -> (u32, u32) {
+        self.starts.as_ref().map_or((line, column), |starts| {
+            let (line, start) = starts[line as usize];
+            (line, start + column)
+        })
     }
 }
