@@ -1,20 +1,24 @@
 //! A client for the API of native TypeScript 7.1 (`tsc --api`): one checker process, asked over
 //! its stdin and stdout. Type checking and typed lint ask the same snapshot.
 
-use std::io::{BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use rsvelte_kernel::output::structured_data::StructuredDataWriter;
 use rsvelte_kernel::source::paths;
 use serde::Deserialize;
+use transport::{Connection, lock};
 
-/// A running `tsc --api`. Requests are serial; the process ends when the session drops.
+/// A running `tsc --api`. The requests of one session are serial. A clone asks the same process at
+/// the same time, which ends when the last of them drops.
+#[derive(Debug, Clone)]
+pub struct Session(Arc<Process>);
+
 #[derive(Debug)]
-pub struct Session {
-    child: Child,
-    input: BufWriter<ChildStdin>,
-    output: BufReader<ChildStdout>,
+struct Process {
+    child: Mutex<Child>,
+    connection: Connection,
     program: String,
 }
 
@@ -215,8 +219,8 @@ impl DiagnosticKind {
 }
 
 impl Session {
-    /// Starts `program arguments --api` in `directory`, with content mappers allowed to run.
-    /// `arguments` start the checker, such as a script for `node`; the API mode takes no
+    /// Starts `program arguments --api --async` in `directory`, with content mappers allowed to
+    /// run. `arguments` start the checker, such as a script for `node`; the API mode takes no
     /// compiler options.
     ///
     /// # Errors
@@ -225,7 +229,7 @@ impl Session {
         let name = program.display().to_string();
         let mut child = Command::new(program)
             .args(arguments)
-            .arg("--api")
+            .args(["--api", "--async"])
             .arg("--cwd")
             .arg(directory)
             .arg(format!(
@@ -242,20 +246,24 @@ impl Session {
         let (Some(input), Some(output)) = (child.stdin.take(), child.stdout.take()) else {
             return Err(format!("{name}: no pipes"));
         };
-        let mut session = Self {
-            child,
-            input: BufWriter::new(input),
-            output: BufReader::new(output),
+        let session = Self(Arc::new(Process {
+            child: Mutex::new(child),
+            connection: Connection::new(input, output),
             program: name,
-        };
-        if let Err(e) = session.request("initialize", b"null") {
-            // A checker without the API mode prints its usage or errors instead of a message.
-            let mut printed = Vec::new();
-            drop(session.output.read_to_end(&mut printed));
-            let printed = String::from_utf8_lossy(&printed);
-            return Err(format!("{e}: {}", printed.trim()));
+        }));
+        let Process {
+            connection,
+            program,
+            ..
+        } = &*session.0;
+        // Not `Self::request`, which would end a checker that still prints what is wrong.
+        match connection.request("initialize", "null") {
+            Ok(_) => Ok(session),
+            Err(e) => Err(format!(
+                "{program}: `initialize`: {e}\n{}",
+                connection.printed()
+            )),
         }
-        Ok(session)
     }
 
     /// Opens the projects of `configs` in a new snapshot, in the same order, with `layer` over
@@ -293,7 +301,7 @@ impl Session {
             w.end_object().end_object();
         }
         w.end_object();
-        let response = self.request("createSnapshot", w.finish().as_bytes())?;
+        let response = self.request("createSnapshot", &w.finish())?;
         let snapshot: Snapshot = self.decode("createSnapshot", &response)?;
         configs
             .iter()
@@ -302,7 +310,7 @@ impl Session {
                     .projects
                     .iter()
                     .find(|p| p.config_file_name == *c)
-                    .ok_or_else(|| format!("{}: no project for {}", self.program, c.display()))
+                    .ok_or_else(|| format!("{}: no project for {}", self.0.program, c.display()))
                     .and_then(|p| {
                         let id = match (p.handle, &p.id) {
                             (Some(handle), _) => ProjectId::Handle(handle),
@@ -310,7 +318,7 @@ impl Session {
                             (None, None) => {
                                 return Err(format!(
                                     "{}: `createSnapshot` named no handle or id for {}",
-                                    self.program,
+                                    self.0.program,
                                     c.display()
                                 ));
                             }
@@ -354,7 +362,7 @@ impl Session {
             .write_string(&paths::typescript(config))
             .end_object();
         let method = "parseConfigFile";
-        let response = self.request(method, w.finish().as_bytes())?;
+        let response = self.request(method, &w.finish())?;
         let parsed: ParsedCommandLine = self.decode(method, &response)?;
         Ok(Config {
             skip_lib_check: parsed.options.skip_lib_check == Some(true),
@@ -390,10 +398,7 @@ impl Session {
         }
         w.end_object();
         let method = kind.method();
-        let response = self.request(method, w.finish().as_bytes())?;
-        if response.is_empty() {
-            return Ok(Vec::new());
-        }
+        let response = self.request(method, &w.finish())?;
         let found: Option<Vec<Diagnostic>> = self.decode(method, &response)?;
         Ok(found.unwrap_or_default())
     }
@@ -414,7 +419,7 @@ impl Session {
             ProjectId::Id(id) => w.write_string(id),
         };
         w.end_object();
-        let response = self.request("getSourceFileNames", w.finish().as_bytes())?;
+        let response = self.request("getSourceFileNames", &w.finish())?;
         self.decode("getSourceFileNames", &response)
     }
 
@@ -445,10 +450,7 @@ impl Session {
         w.key("file").write_string(&paths::typescript(file));
         w.end_object();
         let method = "getSourceFileMetadata";
-        let response = self.request(method, w.finish().as_bytes())?;
-        if response.is_empty() {
-            return Ok(None);
-        }
+        let response = self.request(method, &w.finish())?;
         let metadata: Option<Metadata> = self.decode(method, &response)?;
         Ok(metadata.map(|m| m.is_from_external_library))
     }
@@ -463,62 +465,36 @@ impl Session {
             .key("snapshot")
             .write_number(snapshot)
             .end_object();
-        self.request("release", w.finish().as_bytes()).map(drop)
+        self.request("release", &w.finish()).map(drop)
     }
 
-    fn decode<'a, T: Deserialize<'a>>(&self, method: &str, bytes: &'a [u8]) -> Result<T, String> {
-        serde_json::from_slice(bytes)
-            .map_err(|e| format!("{}: `{method}` answered {e}", self.program))
+    fn decode<'a, T: Deserialize<'a>>(&self, method: &str, json: &'a str) -> Result<T, String> {
+        serde_json::from_str(json)
+            .map_err(|e| format!("{}: `{method}` answered {e}", self.0.program))
     }
 
-    fn request(&mut self, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
-        let io = |e: std::io::Error| format!("{}: `{method}`: {e}", self.program);
-        transport::write(
-            &mut self.input,
-            transport::REQUEST,
-            method.as_bytes(),
-            payload,
-        )
-        .map_err(io)?;
-        loop {
-            let message = transport::read(&mut self.output).map_err(io)?;
-            let same = message.method == method.as_bytes();
-            match message.kind {
-                transport::RESPONSE if same => return Ok(message.payload),
-                transport::ERROR if same => {
-                    return Err(format!(
-                        "{}: `{method}`: {}",
-                        self.program,
-                        String::from_utf8_lossy(&message.payload)
-                    ));
-                }
-                // No callbacks are registered, so the checker reads the file system itself.
-                transport::CALL => {
-                    transport::write(
-                        &mut self.input,
-                        transport::CALL_ERROR,
-                        &message.method,
-                        b"no callbacks",
-                    )
-                    .map_err(io)?;
-                }
-                kind => {
-                    return Err(format!(
-                        "{}: `{method}`: unexpected message {kind} for `{}`",
-                        self.program,
-                        String::from_utf8_lossy(&message.method)
-                    ));
-                }
+    fn request(&self, method: &str, parameters: &str) -> Result<String, String> {
+        let Process {
+            child,
+            connection,
+            program,
+        } = &*self.0;
+        connection.request(method, parameters).map_err(|e| {
+            if connection.failure().is_some() {
+                // Best effort: it ends the write of a request that the checker may never read.
+                drop(lock(child).kill());
             }
-        }
+            format!("{program}: `{method}`: {e}")
+        })
     }
 }
 
-impl Drop for Session {
+impl Drop for Process {
     fn drop(&mut self) {
         // Best effort: the checker exits when its input closes; a kill covers one that hangs.
-        drop(self.child.kill());
-        drop(self.child.wait());
+        let child = self.child.get_mut().unwrap_or_else(PoisonError::into_inner);
+        drop(child.kill());
+        drop(child.wait());
     }
 }
 

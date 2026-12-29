@@ -8,7 +8,7 @@ use rsvelte_typescript_api::Session;
 /// What a type checker must accept: rsvelte opens a generated `tsconfig.json` (with
 /// `contentMappers`) through the checker's API.
 pub(crate) const CONTRACT: &str = "a type checker with the API of TypeScript 7.1 or later: \
-     `--api --cwd <dir> --runExternalCode` and `contentMappers` in tsconfig.json";
+     `--api --async --cwd <dir> --runExternalCode` and `contentMappers` in tsconfig.json";
 
 /// A type checker: `tsc` of TypeScript 7.1, or any product with the same API (`CONTRACT`).
 #[derive(Clone, Debug, PartialEq, Eq)]

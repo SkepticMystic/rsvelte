@@ -4,7 +4,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, Instant};
 
 use base::{BaseProject, base_project};
 use overlay::{overlay_roots, tsconfig_json};
@@ -15,7 +14,7 @@ use rsvelte_kernel::performance::measurement;
 use rsvelte_kernel::source::paths;
 use rsvelte_kernel::source::positions::{LineBreaks, LineIndex, Span};
 use rsvelte_typescript_api::{Layer, Position, Project, Session};
-use shares::{Checked, Helpers, Idle, Resolving, check_shares};
+use shares::{Checked, Resolving, check_shares, open_copies};
 use untyped::reread::{Rereading, apart};
 use untyped::{UntypedDocuments, UntypedImport};
 
@@ -122,7 +121,7 @@ impl Tsc {
         let failed = |e: String| format!("{e}; rsvelte needs {CONTRACT}");
         let _p = measurement::phase("ts.tsc");
         let javascript = untyped::javascript_documents(req, &root, &paths);
-        let (mut session, mut left, mut own) = self
+        let (mut session, left, mut own) = self
             .own_project(
                 req,
                 (base.as_deref(), &root),
@@ -169,28 +168,38 @@ impl Tsc {
             index: &index,
             javascript: &documents.javascript,
         });
-        let opened = if !reading.faces.is_empty() {
-            Some(open_loaded(&mut session, &config, &layer, &mut files).map_err(failed)?)
-        } else if adds_roots || own.script_modules || resolve.is_some() {
-            None
-        } else {
-            left.reused(req, (&root, &paths), &layer, &config)
-        };
-        let helpers = self.helpers(paths.len(), &root, left.open);
-        let shares = (config.as_path(), opened);
-        let (mut checked, idle) =
-            check_shares(&mut session, helpers, shares, &layer, &files, resolve).map_err(failed)?;
+        let threads = self.threads(paths.len());
+        let left = left.filter(|_| {
+            !(adds_roots || own.script_modules || resolve.is_some())
+                && reading.faces.is_empty()
+                && req.env.paths.is_empty()
+                && as_on_disk(req, (&root, &paths), &layer, &config)
+        });
+        let mut projects =
+            open_copies(&mut session, &config, threads, left, &mut layer).map_err(failed)?;
+        if !reading.faces.is_empty() {
+            keep_loaded(&mut session, &projects, &mut files).map_err(failed)?;
+        }
+        let mut checked = check_shares(&mut session, &projects, &files, resolve).map_err(failed)?;
         if resolve.is_some() {
             let modules = Some(&checked.modules);
             let known = (rereading.read(&mut session, &mut layer, modules, &mut documents))
                 .map_err(failed)?;
-            // Where the modules change what an import reads, the files are checked again, by as
-            // many processes as checked them before.
+            // Where the modules change what an import reads, the files are checked again.
             if known.faces != reading.faces {
                 let store = rereading.write(&known.faces, (&store, 2))?;
-                let again = (&*config, mapped(&store), &mut layer, &mut files);
-                let first = (checked, idle);
-                checked = (self.check_again(&mut session, again, first, &root)).map_err(failed)?;
+                layer.files.insert(config.clone(), mapped(&store));
+                let again = open_copies(&mut session, &config, threads, None, &mut layer)
+                    .map_err(failed)?;
+                // One snapshot holds the copies. It frees its types only after the next one has
+                // taken over the parsed files.
+                if let Some(first) = projects.first() {
+                    session.release(first.snapshot).map_err(failed)?;
+                }
+                projects = again;
+                keep_loaded(&mut session, &projects, &mut files).map_err(failed)?;
+                let again = check_shares(&mut session, &projects, &files, None).map_err(failed)?;
+                checked.found = again.found;
             }
             reading = known;
         }
@@ -205,32 +214,6 @@ impl Tsc {
         })
     }
 
-    /// What a second check of `files` finds with the tsconfig `text` at `config`, by as many
-    /// processes as made the first check, with that check's modules; `files` keeps those its
-    /// program loads.
-    fn check_again(
-        &self,
-        session: &mut Session,
-        (config, text, layer, files): (&Path, String, &mut Layer, &mut Vec<&Path>),
-        (first, idle): (Checked, Vec<Idle>),
-        root: &Path,
-    ) -> Result<Checked, String> {
-        layer.files.insert(config.to_owned(), text);
-        let opened = open_loaded(session, config, layer, files)?;
-        let helpers = Helpers {
-            most: idle.len() + 1,
-            at_once: true,
-            idle,
-            ..self.helpers(files.len(), root, None)
-        };
-        let (checked, _) =
-            check_shares(session, helpers, (config, Some(opened)), layer, files, None)?;
-        Ok(Checked {
-            modules: first.modules,
-            ..checked
-        })
-    }
-
     /// The checker's session, with what listing the project's files left of it, and the
     /// project's own root files, as its tsconfig `base` selects them, components included, which
     /// the overlay keeps.
@@ -241,33 +224,31 @@ impl Tsc {
         overlay: (&Path, &Path),
         (javascript, paths): (&HashSet<PathBuf>, &[PathBuf]),
         layer: &mut Layer,
-    ) -> Result<(Session, Left, BaseProject), String> {
+    ) -> Result<(Session, Option<Project>, BaseProject), String> {
         let listed = (self.listed.lock())
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         let Some(listed) = listed else {
             let mut session = self.checker.session(root)?;
             let own = base_project(&mut session, base, req, overlay, javascript, paths, layer)?;
-            return Ok((session, Left::default(), own));
+            return Ok((session, None, own));
         };
         let Listed {
             mut session,
-            open,
             base: known,
             check,
         } = listed;
         // Where no document is mapped, the listing's project is the tsconfig's own.
         let unmapped = req.mapped_files.iter().all(Option::is_none) && req.stand_ins.is_empty();
-        let open = Some(open);
         if let Some(own) = known.filter(|_| unmapped && base.is_some()) {
-            return Ok((session, Left { open, check }, own));
+            return Ok((session, check, own));
         }
         // `base_project` opens its projects in a snapshot of their own.
         if let Some(check) = check {
             session.release(check.snapshot)?;
         }
         let own = base_project(&mut session, base, req, overlay, javascript, paths, layer)?;
-        Ok((session, Left { open, check: None }, own))
+        Ok((session, None, own))
     }
 
     /// The errors of `checked`, at the lines of the documents `index` names, with what
@@ -318,56 +299,19 @@ impl Tsc {
             .collect()
     }
 
-    /// How many checker processes may share `files` documents: as many as asked, else one per
-    /// `FILES_PER_PROCESS`, at most `MOST_PROCESSES` and the CPUs.
-    fn processes(&self, files: usize) -> usize {
+    /// How many threads share `files` documents: as many as asked, else one per
+    /// `FILES_PER_THREAD`, at most `MOST_THREADS` and the CPUs.
+    fn threads(&self, files: usize) -> usize {
         let chosen = self.processes.map_or_else(
             || {
                 let cpus = std::thread::available_parallelism().map_or(1, usize::from);
-                files
-                    .div_ceil(FILES_PER_PROCESS)
-                    .min(MOST_PROCESSES)
+                (files.div_ceil(FILES_PER_THREAD))
+                    .min(MOST_THREADS)
                     .min(cpus)
             },
             usize::from,
         );
         chosen.clamp(1, files.max(1))
-    }
-
-    /// The checker processes that may join the session in checking `files` documents. They open
-    /// the project at once when asked for by number, or when the project took longer than
-    /// `AT_ONCE` to open in `listed`; otherwise only once the check's cost is known.
-    fn helpers(&self, files: usize, root: &Path, listed: Option<Duration>) -> Helpers {
-        Helpers {
-            checker: self.checker.clone(),
-            root: root.to_owned(),
-            most: self.processes(files),
-            at_once: self.processes.is_some() || listed.is_some_and(|open| open > AT_ONCE),
-            idle: Vec::new(),
-        }
-    }
-}
-
-/// What listing the project's files left for the check: how long it took to open the project,
-/// and the project the check checks where it adds nothing to it.
-#[derive(Default)]
-struct Left {
-    open: Option<Duration>,
-    check: Option<Project>,
-}
-
-impl Left {
-    /// The check's project where the overlay adds no root and no option: where it adds no `paths`
-    /// either, and the layer holds only what the disk does, the one the listing opened.
-    fn reused(
-        &mut self,
-        req: &CheckRequest<'_>,
-        documents: (&Path, &[PathBuf]),
-        layer: &Layer,
-        config: &Path,
-    ) -> Option<(Project, Duration)> {
-        (self.check.take().zip(self.open))
-            .filter(|_| req.env.paths.is_empty() && as_on_disk(req, documents, layer, config))
     }
 }
 
@@ -393,10 +337,6 @@ fn as_on_disk(
     same.into_iter().all(|same| same)
 }
 
-/// How long opening a project may take before its helpers open it before the check's cost is
-/// known: waiting to measure the cost delays them by about as long.
-const AT_ONCE: Duration = Duration::from_millis(500);
-
 /// Runs `work` in a new temporary directory, given by its real path, as the checker names files,
 /// and removes the directory after.
 fn in_temporary_directory<T>(
@@ -418,11 +358,11 @@ fn in_temporary_directory<T>(
     result
 }
 
-/// Each process parses the whole program again, so a few documents are not worth one more.
-const FILES_PER_PROCESS: usize = 50;
-/// Each process holds the whole program in memory: on two large projects, four took over 60% more
-/// memory than two and were at most 0.3 s faster.
-const MOST_PROCESSES: usize = 2;
+/// Each thread adds a copy of the project to the checker, so few documents are not worth one more.
+const FILES_PER_THREAD: usize = 100;
+/// Each copy holds its own types: on two large projects and four CPUs, four took over 20% more
+/// memory than two and were at most 0.1 s faster.
+const MOST_THREADS: usize = 2;
 
 /// The files the checker reads over the disk: the documents' texts, the stand-ins, the
 /// declarations and the content mapper's package, which serves the store it returns. It also
@@ -531,21 +471,17 @@ fn unloaded(paths: &[PathBuf], loaded: &[&Path], external: &HashSet<PathBuf>) ->
         .collect()
 }
 
-/// The check's project, opened with `config`, with `files` cut to those its program loads: an
-/// untyped projection imports nothing, so what only such a document imports is not loaded.
-fn open_loaded(
+/// Cuts `files` to those the program of `projects`, which are copies of one, loads: an untyped
+/// projection imports nothing, so what only such a document imports is not loaded.
+fn keep_loaded(
     session: &mut Session,
-    config: &Path,
-    layer: &Layer,
+    projects: &[Project],
     files: &mut Vec<&Path>,
-) -> Result<(Project, Duration), String> {
-    let opening = Instant::now();
-    let project = (session.open(&[config], layer)?.into_iter().next())
-        .ok_or("the checker opened no project")?;
-    let open = opening.elapsed();
-    let program: HashSet<PathBuf> = session.source_file_names(&project)?.into_iter().collect();
+) -> Result<(), String> {
+    let project = projects.first().ok_or("the checker opened no project")?;
+    let program: HashSet<PathBuf> = session.source_file_names(project)?.into_iter().collect();
     files.retain(|file| program.contains(*file));
-    Ok((project, open))
+    Ok(())
 }
 
 /// `File '{0}' not found.`

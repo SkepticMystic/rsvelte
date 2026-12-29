@@ -6,7 +6,6 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 use rsvelte_kernel::computation::registry::Project;
 use rsvelte_kernel::diagnostics::Diagnostic;
@@ -81,9 +80,8 @@ fn root_files(
     // of its own costs as much as the first.
     let check_path = root.join(OVERLAY_CONFIG);
     layer.files.insert(check_path.clone(), check_config(config));
-    // In the directory the check's processes run in, since the check goes on in this one.
+    // In the directory the check runs in, since the check goes on in this process.
     let mut session = tsc.checker.session(root)?;
-    let opening = Instant::now();
     // One snapshot holds both projects.
     let configs = [overlay_path.as_path(), &check_path];
     let opened = declared::open(
@@ -104,7 +102,6 @@ fn root_files(
     };
     let (opened, _) = package_imports::open(&mut session, &configs, &mut layer, opened, &reading)?;
     let mut projects = opened.into_iter();
-    let open = opening.elapsed();
     let (Some(project), Some(check)) = (projects.next(), projects.next()) else {
         return Err("the checker opened no project".to_owned());
     };
@@ -140,7 +137,6 @@ fn root_files(
     }
     let listed = Listed {
         session,
-        open,
         base,
         check,
     };
@@ -195,12 +191,11 @@ fn overlay_config(
     w.finish()
 }
 
-/// What listing a project's files leaves for its check: the checker's process, how long it took
-/// to open the project, and, where the listing already knows them, what the check reads of the
-/// project its tsconfig describes and the project the check checks where it adds nothing.
+/// What listing a project's files leaves for its check: the checker's process, and, where the
+/// listing already knows them, what the check reads of the project its tsconfig describes and the
+/// project the check checks where it adds nothing.
 pub(crate) struct Listed {
     pub(super) session: Session,
-    pub(super) open: Duration,
     pub(super) base: Option<BaseProject>,
     pub(super) check: Option<rsvelte_typescript_api::Project>,
 }
@@ -209,7 +204,6 @@ impl std::fmt::Debug for Listed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Listed")
             .field("session", &self.session)
-            .field("open", &self.open)
             .field("check", &self.check)
             .finish_non_exhaustive()
     }
