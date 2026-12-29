@@ -4,7 +4,7 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -173,6 +173,21 @@ impl Client {
             if message["method"] == method && message.get("id").is_none() {
                 return message["params"].clone();
             }
+            self.answer_or_keep(message);
+        }
+    }
+
+    /// The notifications that no test has waited for.
+    pub(crate) fn waiting(&self) -> &[Value] {
+        &self.notifications
+    }
+
+    /// Keeps the notifications of the next `time`.
+    pub(crate) fn receive_for(&mut self, time: Duration) {
+        let end = Instant::now() + time;
+        while let Ok(message) =
+            (self.messages).recv_timeout(end.saturating_duration_since(Instant::now()))
+        {
             self.answer_or_keep(message);
         }
     }
