@@ -2588,6 +2588,7 @@ version = "0.14.2"
 dependencies = [
  "itoa",
  "libc",
+ "mimalloc-safe",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",

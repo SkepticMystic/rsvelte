@@ -36,6 +36,7 @@ oxc_syntax.workspace = true
 oxc_transformer.workspace = true
 
 [dev-dependencies]
+mimalloc-safe.workspace = true
 libc.workspace = true
 rsvelte_test_harness.workspace = true
 serde_json.workspace = true

@@ -2,17 +2,18 @@ use oxc_allocator::Allocator;
 use oxc_codegen::{Codegen, CodegenOptions};
 use oxc_parser::Parser;
 use oxc_span::SourceType;
+use rsvelte_kernel::output::emitter::{Emitter, Mapping};
 use rsvelte_kernel::source::positions::{LineBreaks, LineIndex};
 
-use super::{Layout, emit_after, emit_with, print};
+use super::{Layout, print, print_after, print_with};
 
-/// The generated offset of every token the printer maps, by an index of the printed text.
-fn indexed(source: &str) -> (Vec<u32>, Vec<u32>) {
+/// Checks the map after `head` against one written from the byte offsets of every token the
+/// printer maps, by indexes of the lines the printer counts. Returns how many it maps.
+fn mapped_by_offsets(head: &str, source: &str) -> usize {
     let allocator = Allocator::default();
     let program = Parser::new(&allocator, source, SourceType::mjs())
         .parse()
         .program;
-    let emitter = emit_with(&program, Some(&LineIndex::new(source)), Layout::Oxc);
     let printed = Codegen::new()
         .with_options(CodegenOptions {
             source_map_path: Some("source".into()),
@@ -21,35 +22,43 @@ fn indexed(source: &str) -> (Vec<u32>, Vec<u32>) {
         })
         .build(&program);
     let generated = LineIndex::with_breaks(&printed.code, LineBreaks::Ecmascript);
-    let sources = LineIndex::with_breaks(source, LineBreaks::Ecmascript);
-    let tokens: Vec<_> = printed.map.expect("a source map").get_tokens().collect();
-    let expected = tokens
-        .iter()
-        .filter_map(|t| generated.offset(t.get_dst_line() + 1, t.get_dst_col()))
-        .zip(tokens.iter())
-        .map(|(g, t)| (g, sources.offset(t.get_src_line() + 1, t.get_src_col())))
-        .collect::<Vec<_>>();
-    assert!(expected.iter().all(|(_, s)| s.is_some()), "{expected:?}");
-    let actual = emitter
-        .mappings
-        .iter()
-        .map(|m| (m.generated, Some(m.source_text)))
-        .collect::<Vec<_>>();
-    assert_eq!(actual, expected, "{:?}", printed.code);
-    (
-        actual.iter().map(|m| m.0).collect(),
-        expected.iter().map(|m| m.0).collect(),
-    )
+    let original = LineIndex::with_breaks(source, LineBreaks::Ecmascript);
+    let offset = |index: &LineIndex, line: u32, column: u32| {
+        (index.offset(line + 1, column)).expect("a position of the text")
+    };
+    let mappings: Vec<_> = (printed.map.expect("a source map").get_tokens())
+        .map(|token| Mapping {
+            generated: head.len() as u32
+                + offset(&generated, token.get_dst_line(), token.get_dst_col()),
+            source_text: offset(&original, token.get_src_line(), token.get_src_col()),
+            len: 0,
+        })
+        .collect();
+    let count = mappings.len();
+    let emitter = Emitter {
+        out: format!("{head}{}", printed.code),
+        mappings,
+        ..Emitter::default()
+    };
+    let expected = emitter.source_map(source, &LineIndex::new(source), "a.js");
+    let actual = print_after(&[head], &program, Some("a.js"), Layout::Oxc);
+    assert_eq!(actual.code, emitter.out);
+    assert_eq!(actual.map, Some(expected), "{:?}", actual.code);
+    count
 }
 
 #[test]
-fn a_mapping_lands_where_an_index_of_both_texts_puts_it() {
+fn a_map_counts_the_lines_and_columns_that_byte_offsets_give() {
     for source in [
         "let é = 'ü😀';\r\nconst t = `a\u{2028}b\r\nc`;\nf(é, t, `${é}x`);\n",
         "let a = 1;\rlet b = '\u{2029}';\u{2029}g(a, b);\n",
+        "\u{feff}let a = 1; f(a);\nf(a);\n",
+        "let a = 1;\nf(a);\n",
     ] {
-        let (actual, _) = indexed(source);
-        assert!(actual.len() > 5, "{actual:?}");
+        for head in ["", "/* a\n */\n", "/* 😀\u{2028} */ "] {
+            let mapped = mapped_by_offsets(head, source);
+            assert!(mapped > 4, "{mapped} in {source:?}");
+        }
     }
 }
 
@@ -87,25 +96,13 @@ fn each_print_owns_exactly_its_output() {
 }
 
 #[test]
-fn a_head_is_written_before_the_program_and_moves_every_mapping_past_it() {
-    let source = "let a = 1;\nf(a);\n";
+fn only_a_named_source_gets_a_map() {
     let allocator = Allocator::default();
-    let program = Parser::new(&allocator, source, SourceType::mjs())
+    let program = Parser::new(&allocator, "f(a);\n", SourceType::mjs())
         .parse()
         .program;
-    let lines = LineIndex::new(source);
-    let bare = emit_with(&program, Some(&lines), Layout::Oxc);
-    let head = ["/* a", " */\n"];
-    let headed = emit_after(&head, &program, Some(&lines), Layout::Oxc);
-    assert_eq!(headed.out, format!("/* a */\n{}", bare.out));
-    assert!(!bare.mappings.is_empty());
-    let moved = |e: &rsvelte_kernel::output::emitter::Emitter| -> Vec<(u32, u32)> {
-        (e.mappings.iter())
-            .map(|m| (m.generated, m.source_text))
-            .collect()
-    };
-    let expected: Vec<_> = moved(&bare).into_iter().map(|(g, s)| (g + 8, s)).collect();
-    assert_eq!(moved(&headed), expected);
-    let unmapped = emit_after(&head, &program, None, Layout::Oxc);
-    assert_eq!(unmapped.out, headed.out);
+    let unmapped = print_after(&["/* a", " */\n"], &program, None, Layout::Oxc);
+    let bare = print_with(&program, Layout::Oxc);
+    assert_eq!(unmapped.code, format!("/* a */\n{bare}"));
+    assert_eq!(unmapped.map, None);
 }

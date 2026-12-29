@@ -10,8 +10,9 @@ use rsvelte_kernel::computation::registry::Registry;
 use rsvelte_kernel::diagnostics::Diagnostic;
 use rsvelte_kernel::performance::stack::for_text;
 use rsvelte_kernel::source::document::{Document, DocumentError};
-use rsvelte_kernel::source::positions::{LineBreaks, Span};
+use rsvelte_kernel::source::positions::Span;
 use rsvelte_plugin_interface::Function;
+use rsvelte_typescript_compile::print::Printed;
 
 use crate::computation::CompileConfiguration;
 use crate::rejection::Rejection;
@@ -104,6 +105,13 @@ pub struct JavaScript {
     pub map: String,
 }
 
+impl From<Printed> for JavaScript {
+    fn from(Printed { code, map }: Printed) -> Self {
+        let map = map.expect("a compile names its source");
+        Self { code, map }
+    }
+}
+
 #[derive(Debug)]
 pub struct Stylesheet {
     pub code: String,
@@ -163,12 +171,12 @@ fn compile_component(source: &str, options: &CompileOptions) -> Result<Reported,
     let filename = Filename::new(&options.filename, options.root_dir.as_deref());
     let document = document(filename, source).map_err(Rejection::parsing)?;
     let context = DocumentContext::new(&document, registry.artifacts());
-    let compiled = crate::task::compiled(&context, options.generate, options.development, true)?;
-    let map = compiled.javascript.source_map(
-        context.source_text(),
-        context.lines(LineBreaks::Newline),
-        source_name(&options.filename),
-    );
+    let compiled = crate::task::compiled(
+        &context,
+        options.generate,
+        options.development,
+        Some(source_name(&options.filename)),
+    )?;
     // Rendered again with its map, which only this entry point returns.
     let stylesheet = compiled.stylesheet.and_then(|_| {
         let (code, map) = crate::computation::mapped_stylesheet(&context, options.development.dev)?;
@@ -181,10 +189,7 @@ fn compile_component(source: &str, options: &CompileOptions) -> Result<Reported,
         });
     Ok(Reported {
         result: CompileResult {
-            js: JavaScript {
-                code: compiled.javascript.out,
-                map,
-            },
+            js: compiled.javascript.into(),
             css: stylesheet,
             warnings: compiled.warnings.to_vec(),
         },
@@ -252,7 +257,6 @@ pub(crate) fn compile_module_reported(
 fn compile_javascript(source: &str, options: &ModuleCompileOptions) -> Result<Reported, Rejection> {
     let filename = Filename::new(&options.filename, options.root_dir.as_deref());
     let document = document(filename, source).map_err(Rejection::parsing)?;
-    let lines = rsvelte_kernel::source::positions::LineIndex::new(source);
     // The official one reads JavaScript whatever the name says.
     let read =
         crate::module::read(&document, oxc_span::SourceType::mjs()).map_err(Rejection::parsing)?;
@@ -261,17 +265,11 @@ fn compile_javascript(source: &str, options: &ModuleCompileOptions) -> Result<Re
         &document,
         options.generate,
         options.dev,
-        Some(&lines),
+        Some(source_name(&options.filename)),
     )?;
-    let map = module
-        .javascript
-        .source_map(source, &lines, source_name(&options.filename));
     Ok(Reported {
         result: CompileResult {
-            js: JavaScript {
-                code: module.javascript.out,
-                map,
-            },
+            js: module.javascript.into(),
             css: None,
             warnings: module.warnings,
         },

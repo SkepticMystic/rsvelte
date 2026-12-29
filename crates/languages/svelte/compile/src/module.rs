@@ -5,15 +5,13 @@ use oxc_span::SourceType;
 use rsvelte_kernel::computation::database::{Artifact, DocumentContext};
 use rsvelte_kernel::computation::task::{Task, TaskOutput};
 use rsvelte_kernel::diagnostics::Diagnostic;
-use rsvelte_kernel::output::emitter::Emitter;
 use rsvelte_kernel::performance::measurement;
 use rsvelte_kernel::source::document::Document;
-use rsvelte_kernel::source::positions::LineIndex;
 use rsvelte_svelte_semantic::compiler_syntax_tree::{Children, CompilerSyntaxTreeBuilder};
 use rsvelte_svelte_semantic::input::ComponentInput;
 use rsvelte_svelte_semantic::resolve::{Resolution, resolve_module};
 use rsvelte_svelte_semantic::warnings::module_warnings;
-use rsvelte_typescript_compile::print;
+use rsvelte_typescript_compile::print::{self, Printed};
 use rsvelte_typescript_tree::{ProgramIdentifier, Tree};
 
 use crate::rejection::Rejection;
@@ -57,7 +55,7 @@ impl Task for CompileModule {
             });
         match compiled {
             Ok(module) => {
-                out.file("js", module.javascript.out);
+                out.file("js", module.javascript.code);
                 out.diagnostics.extend(module.warnings);
             }
             Err(diagnostic) => out.diagnostics.push(diagnostic),
@@ -126,11 +124,11 @@ impl Artifact for ReadModule {
 
 /// One target's module and the warnings upstream shows for it.
 pub(crate) struct Module {
-    pub(crate) javascript: Emitter,
+    pub(crate) javascript: Printed,
     pub(crate) warnings: Vec<Diagnostic>,
 }
 
-/// One target's module, printed, with its mappings to `document` when `lines` is given.
+/// One target's module, printed; with `source_name`, also its source map, which names the source so.
 ///
 /// # Errors
 ///
@@ -140,7 +138,7 @@ pub(crate) fn compiled(
     document: &Document,
     target: Target,
     dev: bool,
-    lines: Option<&LineIndex>,
+    source_name: Option<&str>,
 ) -> Result<Module, Rejection> {
     let Read {
         javascript,
@@ -171,21 +169,21 @@ pub(crate) fn compiled(
         crate::compiler::VERSION,
         " */\n",
     ];
-    let emitted = rsvelte_typescript_tree::with_scratch_arena(|allocator| {
+    let printed = rsvelte_typescript_tree::with_scratch_arena(|allocator| {
         let module = {
             let _p = measurement::phase(target.lower_phase());
             lower::lower_module(&input, res, target, dev, allocator)?
         };
         let _p = measurement::phase("js.print");
-        Ok::<_, Rejection>(print::emit_after(
+        Ok::<_, Rejection>(print::print_after(
             &banner,
             &module.program,
-            lines,
+            source_name,
             module.layout(),
         ))
     })?;
     Ok(Module {
-        javascript: emitted,
+        javascript: printed,
         warnings: warnings.clone(),
     })
 }

@@ -4,14 +4,12 @@ use rsvelte_kernel::computation::plugins::{Dependency, Plugin};
 use rsvelte_kernel::computation::registry::Registry;
 use rsvelte_kernel::computation::task::{Task, TaskOutput};
 use rsvelte_kernel::diagnostics::Diagnostic;
-use rsvelte_kernel::output::emitter::Emitter;
 use rsvelte_kernel::performance::measurement;
 use rsvelte_kernel::source::document::Document;
-use rsvelte_kernel::source::positions::LineBreaks;
 use rsvelte_svelte_semantic::warnings::Ignores;
 use rsvelte_svelte_semantic::{Analyzed, Lowered, Resolved};
 use rsvelte_svelte_syntax::Parsed;
-use rsvelte_typescript_compile::print;
+use rsvelte_typescript_compile::print::{self, Printed};
 
 use crate::computation::{DevelopmentPlanned, DevelopmentStylesheet, MappedStylesheet, Validated};
 use crate::rejection::Rejection;
@@ -154,17 +152,15 @@ impl Task for Compile {
     }
 
     fn run(&self, context: &DocumentContext<'_>, out: &mut TaskOutput) {
-        match compiled(context, self.target, self.development, self.mapped) {
+        let source_name = self
+            .mapped
+            .then(|| crate::compiler::source_name(&context.document.path));
+        match compiled(context, self.target, self.development, source_name) {
             Ok(compiled) => {
-                if self.mapped {
-                    let map = compiled.javascript.source_map(
-                        context.source_text(),
-                        context.lines(LineBreaks::Newline),
-                        crate::compiler::source_name(&context.document.path),
-                    );
+                if let Some(map) = compiled.javascript.map {
                     out.file("js.map", map);
                 }
-                out.file("js", compiled.javascript.out);
+                out.file("js", compiled.javascript.code);
                 // An empty stylesheet is no file, as the official output writes none.
                 if let Some(stylesheet) = compiled.stylesheet.filter(|s| !s.is_empty()) {
                     out.file("css", stylesheet.to_owned());
@@ -179,13 +175,15 @@ impl Task for Compile {
 /// One target's output: the module, the stylesheet when the component does not inject it, and the
 /// warnings `compile` shows.
 pub(crate) struct Compiled<'a> {
-    pub(crate) javascript: Emitter,
+    pub(crate) javascript: Printed,
     pub(crate) stylesheet: Option<&'a str>,
     pub(crate) warnings: &'a [Diagnostic],
     /// How many of `warnings`, from the first, the compiler emits before its analysis.
     pub(crate) warnings_before_analysis: usize,
 }
 
+/// With `source_name`, the module carries its source map, which names the source so.
+///
 /// # Errors
 ///
 /// What [`lower_document`] rejects, then the error that stops the warnings, with how far the
@@ -194,14 +192,15 @@ pub(crate) fn compiled<'a>(
     context: &'a DocumentContext<'_>,
     target: Target,
     development: Development,
-    mapped: bool,
+    source_name: Option<&str>,
 ) -> Result<Compiled<'a>, Rejection> {
     let javascript = rsvelte_typescript_tree::with_scratch_arena(|allocator| {
         let module = lowered(context, target, development, allocator)?;
         let _p = measurement::phase("js.print");
-        Ok::<_, Rejection>(print::emit_with(
+        Ok::<_, Rejection>(print::print_after(
+            &[],
             &module.program,
-            mapped.then(|| context.lines(LineBreaks::Newline)),
+            source_name,
             module.layout(),
         ))
     })?;
