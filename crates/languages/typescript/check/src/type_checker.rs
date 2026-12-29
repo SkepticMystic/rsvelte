@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
 
 use rsvelte_typescript_api::Session;
 
@@ -43,6 +44,25 @@ impl TypeChecker {
     pub(crate) fn session(&self, directory: &Path) -> Result<Session, String> {
         Session::start(&self.program, &self.arguments, directory)
             .map_err(|e| self.version().err().unwrap_or(e))
+    }
+
+    /// The files that make up the command run in `directory`, which tell when another checker is
+    /// installed in the place of this one; `None` where the program is not found.
+    pub(crate) fn installed(&self, directory: &Path) -> Option<Vec<InstalledFile>> {
+        let is_bare = self.program.components().count() == 1;
+        let program = if is_bare {
+            let directories = std::env::var_os("PATH")?;
+            (std::env::split_paths(&directories))
+                .map(|directory| directory.join(&self.program))
+                .find(|program| program.is_file())?
+        } else {
+            self.program.clone()
+        };
+        let scripts = self.arguments.iter().map(|script| directory.join(script));
+        std::iter::once(program)
+            .chain(scripts.filter(|script| script.is_file()))
+            .map(|file| InstalledFile::read(&file).ok())
+            .collect()
     }
 
     /// The version `--version` prints; `Err` where the checker cannot start or is too old.
@@ -92,6 +112,28 @@ impl TypeChecker {
             }
             _ => format!("type checker `{self}`: {e}"),
         }
+    }
+}
+
+/// A file as it was installed.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct InstalledFile {
+    real: PathBuf,
+    size: u64,
+    modified: SystemTime,
+    /// Package managers give files a fixed time of modification. Not every system knows this one.
+    created: Option<SystemTime>,
+}
+
+impl InstalledFile {
+    fn read(file: &Path) -> std::io::Result<Self> {
+        let metadata = std::fs::metadata(file)?;
+        Ok(Self {
+            real: rsvelte_kernel::source::paths::canonicalize(file)?,
+            size: metadata.len(),
+            modified: metadata.modified()?,
+            created: metadata.created().ok(),
+        })
     }
 }
 

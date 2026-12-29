@@ -2,9 +2,10 @@
 
 pub(crate) mod check;
 pub use check::{
-    Check, CheckedDocument, Documents, FileReader, Hidden, Import, InMemory, LanguageDiagnostics,
-    MapBack, MappedLanguage, MappedLanguages, StandIn, Tsc, TypeCheckers, TypeScriptDocument,
-    TypeScriptEnv, TypeScriptStandIn, TypeScriptView, placement, reported_lines, write_report,
+    Check, CheckedDocument, Documents, FileReader, Hidden, Import, InMemory, KeptChecker,
+    KeptCheckers, LanguageDiagnostics, MapBack, MappedLanguage, MappedLanguages, StandIn, Tsc,
+    TypeCheckers, TypeScriptDocument, TypeScriptEnv, TypeScriptStandIn, TypeScriptView, placement,
+    reported_lines, write_report,
 };
 
 mod extension;
