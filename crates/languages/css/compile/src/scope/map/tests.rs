@@ -22,3 +22,16 @@ fn a_map_matches_magic_string() {
          t\":[\"<style>p {}\\n</style>\"],\"names\":[],\"mappings\":\"AAAO,KAAG;\"}"
     );
 }
+
+// As above, with `appendLeft(12, '.x')`, `overwrite(18, 22, 'c\nd')` and a location at each offset
+// below; magic-string counts the two emoji units where the offsets here count four bytes.
+#[test]
+fn a_location_maps_at_a_chunks_start_but_not_on_a_newline_or_in_an_edit() {
+    let source = "<style>\np\u{1f600}a{}\r\n\r\nb,\ni{}</style>";
+    let edits = [(14, 14, ".x"), (20, 24, "c\nd")];
+    let locations = [7, 8, 9, 13, 16, 17, 18, 19, 20, 21, 24, 25];
+    let range = Span::new(7, 26);
+    let map = json(source, "App.svelte", &edits, range, &locations);
+    let mappings = "\"mappings\":\";AACA,CAAC,EAAE,GAAC,EAAE;AACN;AACA;AAAA,CACC,CAAC\"}";
+    assert!(map.ends_with(mappings), "{map}");
+}

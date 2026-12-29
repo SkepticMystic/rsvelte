@@ -26,6 +26,7 @@ pub mod index;
 pub mod output {
     pub mod edits;
     pub mod emitter;
+    pub mod source_map;
     pub mod structured_data;
 }
 /// Runtime measurements and reusable working buffers.
