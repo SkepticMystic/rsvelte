@@ -2,10 +2,26 @@
 
 use std::path::{Path, PathBuf};
 
+use rsvelte_kernel::computation::file_facts::FileFact;
+
 use super::{SvelteConfig, parse_file, parse_vite, vite};
 
 const VITE_EXTENSIONS: [&str; 6] = ["js", "mjs", "ts", "cjs", "mts", "cts"];
 const SVELTE_EXTENSIONS: [&str; 5] = ["js", "cjs", "mjs", "ts", "mts"];
+
+/// The configuration the files of a directory hold ([`in_directory`]).
+#[derive(Debug)]
+pub struct DirectoryConfiguration;
+
+impl FileFact for DirectoryConfiguration {
+    type Output = Option<Result<SvelteConfig, String>>;
+
+    const NAME: &'static str = "svelte.svelte_config_directory";
+
+    fn read(path: &Path) -> Self::Output {
+        in_directory(path, |file| std::fs::read_to_string(file).ok())
+    }
+}
 
 /// The configuration of `directory`: the Svelte options its `vite.config.*` passes a plugin, else
 /// its `svelte.config.js`, `.cjs`, `.mjs`, `.ts` or `.mts`, in those orders.

@@ -1,9 +1,8 @@
 //! The facts about a document's project that a host with a file system finds next to it, as
 //! `svelte-eslint-parser` and `eslint-plugin-svelte` find them.
 //!
-//! Each `package.json`, `svelte.config.*` and `vite.config.*` is a [`FileFact`] of its own path,
-//! so a run reads it once for all the documents below it, and a host that invalidates the path
-//! drops it alone.
+//! Each `package.json`, and each directory's `svelte.config.*` and `vite.config.*` together, is a
+//! [`FileFact`], so a run reads and evaluates it once for all the documents below it.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -12,7 +11,7 @@ use rsvelte_kernel::computation::database::Facet;
 use rsvelte_kernel::computation::file_facts::{FileFact, FileFacts};
 use rsvelte_kernel::computation::registry::Registry;
 
-use crate::SvelteConfig;
+use crate::svelte_config::{DirectoryConfiguration, SvelteConfig};
 
 mod disk;
 mod package;
@@ -202,19 +201,6 @@ impl FileFact for InstalledKit {
     }
 }
 
-/// The text of a file that may hold the Svelte configuration; `None` when it is no file.
-struct ConfigSource;
-
-impl FileFact for ConfigSource {
-    type Output = Option<String>;
-
-    const NAME: &'static str = "svelte.lint.svelte_config_file";
-
-    fn read(path: &Path) -> Self::Output {
-        std::fs::read_to_string(path).ok()
-    }
-}
-
 /// The project of the nearest `package.json` above the document (`getProjectRootDir`), with the
 /// version of `SvelteKit` it uses (`getSvelteKitVersion`).
 ///
@@ -277,11 +263,7 @@ pub fn svelte_config_near(files: &FileFacts, document: &Path) -> Result<SvelteCo
         .ancestors()
         .skip(1)
         .filter(|directory| directory.parent().is_some())
-        .find_map(|directory| {
-            crate::svelte_config::in_directory(directory, |file| {
-                (*files.get::<ConfigSource>(file)).clone()
-            })
-        })
+        .find_map(|directory| (*files.get::<DirectoryConfiguration>(directory)).clone())
         .unwrap_or_else(|| Ok(SvelteConfig::default()))
 }
 

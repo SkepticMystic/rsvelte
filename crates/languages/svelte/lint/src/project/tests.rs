@@ -134,11 +134,6 @@ fn a_svelte_config_is_read_once_until_it_changes() {
         routes(&files, &directory, "b.svelte").as_deref(),
         Some("pages")
     );
-    files.invalidate(&directory.path("a.svelte"));
-    assert_eq!(
-        routes(&files, &directory, "b.svelte").as_deref(),
-        Some("pages")
-    );
     files.invalidate(&directory.path("svelte.config.js"));
     assert_eq!(
         routes(&files, &directory, "b.svelte").as_deref(),
