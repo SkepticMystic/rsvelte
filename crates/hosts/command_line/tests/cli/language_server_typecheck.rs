@@ -91,7 +91,7 @@ pub(crate) fn published(
     }
 }
 
-fn change(client: &mut Client, path: &Path, version: u64, text: &str) {
+pub(crate) fn change(client: &mut Client, path: &Path, version: u64, text: &str) {
     client.notify(
         "textDocument/didChange",
         &json!({

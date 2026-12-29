@@ -6,7 +6,7 @@
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use rsvelte_kernel::computation::database::{ArtifactRegistry, DocumentContext, Facet};
 use rsvelte_kernel::computation::registry::Contribution;
@@ -31,6 +31,8 @@ pub struct Tsc {
     listed: Arc<std::sync::Mutex<Option<run::Listed>>>,
     /// The envs of the languages the listing names, which the check adds without their documents.
     languages: Arc<std::sync::Mutex<Vec<Arc<TypeScriptEnv>>>>,
+    /// Where a host that checks again and again keeps the checker, which every clone shares.
+    pub(crate) kept: Arc<OnceLock<KeptChecker>>,
 }
 
 impl Tsc {
@@ -46,6 +48,7 @@ impl Tsc {
             processes,
             listed: Arc::default(),
             languages: Arc::default(),
+            kept: Arc::default(),
         }
     }
 }
@@ -309,6 +312,14 @@ impl Contribution for TypeCheckers {
     type Item = TypeChecker;
 }
 
+/// Where a host that checks again and again gives each configured check the checker it keeps.
+#[derive(Debug)]
+pub struct KeptCheckers;
+
+impl Contribution for KeptCheckers {
+    type Item = Arc<OnceLock<KeptChecker>>;
+}
+
 /// A document the run does not check but other documents may import.
 struct StandInPart {
     path: String,
@@ -542,6 +553,7 @@ pub use language::LanguageDiagnostics;
 mod part;
 
 mod run;
+pub use run::KeptChecker;
 pub(crate) use run::{CheckRequest, ContentMappedInput, Report};
 
 #[cfg(test)]

@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use base::{BaseProject, base_project};
+use kept::Lent;
 use overlay::{overlay_roots, tsconfig_json};
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
@@ -176,7 +177,11 @@ impl Tsc {
         } else {
             left.reused(req, (&root, &paths), &layer, &config)
         };
-        let helpers = self.helpers(paths.len(), &root, left.open);
+        let mut helpers = self.helpers(paths.len(), &root, left.open);
+        if session.checks > 0 {
+            // Another process would start, and parse every file, to save less than that.
+            helpers.most = 1;
+        }
         let shares = (config.as_path(), opened);
         let (mut checked, idle) =
             check_shares(&mut session, helpers, shares, &layer, &files, resolve).map_err(failed)?;
@@ -194,7 +199,6 @@ impl Tsc {
             }
             reading = known;
         }
-        // The session ends when it drops, which frees the snapshot with the process.
         let unloaded = unloaded(&paths, &files, &documents.external);
         let untyped = (reading.untyped.as_slice(), own.reports_untyped);
         let diagnostics = self.findings(req, checked, &index, &unloaded, untyped)?;
@@ -241,12 +245,12 @@ impl Tsc {
         overlay: (&Path, &Path),
         (javascript, paths): (&HashSet<PathBuf>, &[PathBuf]),
         layer: &mut Layer,
-    ) -> Result<(Session, Left, BaseProject), String> {
+    ) -> Result<(Lent, Left, BaseProject), String> {
         let listed = (self.listed.lock())
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         let Some(listed) = listed else {
-            let mut session = self.checker.session(root)?;
+            let mut session = self.session(root)?;
             let own = base_project(&mut session, base, req, overlay, javascript, paths, layer)?;
             return Ok((session, Left::default(), own));
         };
@@ -566,6 +570,7 @@ fn unlocated(checker: &TypeChecker, d: &rsvelte_typescript_api::Diagnostic) -> S
 
 mod base;
 mod declared;
+mod kept;
 mod mapped;
 mod overlay;
 mod package_imports;
@@ -574,6 +579,7 @@ mod script_module;
 mod selection;
 mod shares;
 mod untyped;
+pub use kept::KeptChecker;
 pub(crate) use mapped::ContentMappedInput;
 pub(crate) use project::Listed;
 pub(crate) use untyped::{CheckedImport, checked_imports};

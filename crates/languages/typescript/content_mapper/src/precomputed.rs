@@ -55,6 +55,10 @@ impl Named {
     }
 }
 
+/// How many projects' stores stay in memory, which is more than one check has. One that is asked
+/// about again is read again.
+const MOST_PROJECTS: usize = 8;
+
 /// Every projection of one check, by the file name the checker reads.
 #[derive(Deserialize)]
 struct Store {
@@ -95,6 +99,10 @@ pub fn serve_precomputed_or(
             return missing(input, output);
         };
         if !projects.contains_key(raw) {
+            // A checker that a host keeps names new options for each check.
+            if projects.len() == MOST_PROJECTS {
+                projects.clear();
+            }
             projects.insert(raw.to_owned(), Named::read(raw)?);
         }
         let named = &projects[raw];

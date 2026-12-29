@@ -16,6 +16,11 @@ pub struct Session {
     input: BufWriter<ChildStdin>,
     output: BufReader<ChildStdout>,
     program: String,
+    /// The snapshots the checker holds.
+    held: Vec<u64>,
+    /// Those it holds only until another one is open.
+    outdated: Vec<u64>,
+    failed: bool,
 }
 
 /// A program the checker built from one tsconfig, in one snapshot.
@@ -247,6 +252,9 @@ impl Session {
             input: BufWriter::new(input),
             output: BufReader::new(output),
             program: name,
+            held: Vec::new(),
+            outdated: Vec::new(),
+            failed: false,
         };
         if let Err(e) = session.request("initialize", b"null") {
             // A checker without the API mode prints its usage or errors instead of a message.
@@ -259,7 +267,7 @@ impl Session {
     }
 
     /// Opens the projects of `configs` in a new snapshot, in the same order, with `layer` over
-    /// the disk.
+    /// the disk, all of which the checker reads again.
     ///
     /// # Errors
     /// The checker fails, or does not open a project for each config.
@@ -295,6 +303,10 @@ impl Session {
         w.end_object();
         let response = self.request("createSnapshot", w.finish().as_bytes())?;
         let snapshot: Snapshot = self.decode("createSnapshot", &response)?;
+        self.held.push(snapshot.snapshot);
+        for outdated in std::mem::take(&mut self.outdated) {
+            self.release(outdated)?;
+        }
         configs
             .iter()
             .map(|c| {
@@ -453,6 +465,19 @@ impl Session {
         Ok(metadata.map(|m| m.is_from_external_library))
     }
 
+    /// Frees every snapshot, the last one only once the next one is open: the checker does not
+    /// parse a file again whose text another snapshot holds.
+    ///
+    /// # Errors
+    /// The checker fails.
+    pub fn outdate(&mut self) -> Result<(), String> {
+        self.outdated.extend(self.held.pop());
+        for held in std::mem::take(&mut self.held) {
+            self.release(held)?;
+        }
+        Ok(())
+    }
+
     /// Frees a snapshot's programs in the checker.
     ///
     /// # Errors
@@ -463,6 +488,7 @@ impl Session {
             .key("snapshot")
             .write_number(snapshot)
             .end_object();
+        self.held.retain(|held| *held != snapshot);
         self.request("release", w.finish().as_bytes()).map(drop)
     }
 
@@ -471,7 +497,19 @@ impl Session {
             .map_err(|e| format!("{}: `{method}` answered {e}", self.program))
     }
 
+    /// Whether a request has failed, after which the checker may answer no other.
+    #[must_use]
+    pub const fn failed(&self) -> bool {
+        self.failed
+    }
+
     fn request(&mut self, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+        let answer = self.answer(method, payload);
+        self.failed |= answer.is_err();
+        answer
+    }
+
+    fn answer(&mut self, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
         let io = |e: std::io::Error| format!("{}: `{method}`: {e}", self.program);
         transport::write(
             &mut self.input,

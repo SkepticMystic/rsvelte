@@ -12,8 +12,9 @@ use rsvelte_kernel::computation::registry::Project;
 use rsvelte_kernel::diagnostics::Diagnostic;
 use rsvelte_kernel::output::structured_data::StructuredDataWriter;
 use rsvelte_kernel::source::positions::{LineBreaks, LineIndex, Span};
-use rsvelte_typescript_api::{Layer, Session};
+use rsvelte_typescript_api::Layer;
 
+use super::kept::Lent;
 use super::mapped::{normalized, package_json, write_declared, write_files, write_no_mappers};
 use super::package_imports::{self, Reading, WriteOptions};
 use super::selection::Selected;
@@ -82,7 +83,7 @@ fn root_files(
     let check_path = root.join(OVERLAY_CONFIG);
     layer.files.insert(check_path.clone(), check_config(config));
     // In the directory the check's processes run in, since the check goes on in this one.
-    let mut session = tsc.checker.session(root)?;
+    let mut session = tsc.session(root)?;
     let opening = Instant::now();
     // One snapshot holds both projects.
     let configs = [overlay_path.as_path(), &check_path];
@@ -199,7 +200,7 @@ fn overlay_config(
 /// to open the project, and, where the listing already knows them, what the check reads of the
 /// project its tsconfig describes and the project the check checks where it adds nothing.
 pub(crate) struct Listed {
-    pub(super) session: Session,
+    pub(super) session: Lent,
     pub(super) open: Duration,
     pub(super) base: Option<BaseProject>,
     pub(super) check: Option<rsvelte_typescript_api::Project>,

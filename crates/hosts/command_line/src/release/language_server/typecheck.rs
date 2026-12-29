@@ -1,6 +1,7 @@
 //! The type check of `rsvelte typecheck`, run in each workspace folder on the editor's texts.
 //! After a change and a pause, the folder's project is checked again, and the editor gets the
-//! errors of every file of it, as `rsvelte typecheck` prints them.
+//! errors of every file of it, as `rsvelte typecheck` prints them. Each check reads the disk again,
+//! so nothing has to notice what changed there; only the checker's process stays.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -10,6 +11,7 @@ use std::time::Duration;
 
 use oxc_language_server::uri_utils::{file_path_to_uri, uri_to_file_path};
 use rsvelte_kernel::diagnostics::{Diagnostic as Found, Severity};
+use rsvelte_typescript_check::{KeptChecker, KeptCheckers};
 use tokio::sync::Notify;
 use tower_lsp_server::gen_lsp_types::{
     Code, Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
@@ -154,6 +156,9 @@ impl LanguageServer for TypeCheck {
 /// Checks each folder after each change of a text or a setting, until the editor asks the server
 /// to shut down.
 async fn check_on_change(client: Client, state: Arc<State>, mut plugins: Current) {
+    let folders: Vec<_> = (lock(&state.folders).iter())
+        .map(|folder| (folder.clone(), KeptChecker::default()))
+        .collect();
     while !state.stopped.load(Ordering::Relaxed) {
         tokio::select! {
             () = state.changed.notified() => {}
@@ -164,12 +169,12 @@ async fn check_on_change(client: Client, state: Arc<State>, mut plugins: Current
         if state.stopped.load(Ordering::Relaxed) {
             return;
         }
-        let folders = lock(&state.folders).clone();
+        let folders = folders.clone();
         let open = lock(&state.open).clone();
         let wanted = Arc::clone(&plugins.borrow_and_update());
         let checked = tokio::task::spawn_blocking(move || {
             (folders.iter())
-                .map(|folder| check(folder, &open, &wanted))
+                .map(|(folder, kept)| check(folder, &open, &wanted, kept))
                 .collect::<Vec<_>>()
         })
         .await;
@@ -209,11 +214,13 @@ async fn check_on_change(client: Client, state: Arc<State>, mut plugins: Current
 }
 
 /// The errors of each file of the project in `folder` that has any, by the file's URI, as
-/// `rsvelte typecheck` run in `folder` finds them in the editor's texts.
+/// `rsvelte typecheck` run in `folder` finds them in the editor's texts. `kept` holds the checker
+/// from one check to the next.
 fn check(
     folder: &Folder,
     open: &HashMap<PathBuf, (Uri, String)>,
     plugins: &Plugins,
+    kept: &KeptChecker,
 ) -> std::result::Result<HashMap<Uri, Vec<Diagnostic>>, String> {
     let installation = super::super::installation(super::super::TYPECHECK);
     let (reg, _) = crate::configured_registry(
@@ -222,12 +229,18 @@ fn check(
         installation,
         &folder.given,
     )?;
+    for keeps in reg.contributions::<KeptCheckers>() {
+        keeps.get_or_init(|| kept.clone());
+    }
     let text = |path: &Path| {
         let path = real(path)?;
         open.get(&path).map(|(_, text)| text.clone())
     };
     let mut found = HashMap::new();
-    match typecheck::check(&reg, super::super::TYPECHECK, &text)? {
+    let run = || typecheck::check(&reg, super::super::TYPECHECK, &text);
+    let checked = run();
+    let checked = if kept.take_failure() { run() } else { checked };
+    match checked? {
         Checked::Files(files) => {
             for (document, result) in files {
                 let path = document.file_path();

@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use rsvelte_kernel::computation::registry::{ProjectFiles, Registry};
 use rsvelte_plugin_interface::{
@@ -10,7 +11,7 @@ use rsvelte_plugin_interface::{
 use serde::Deserialize;
 
 use crate::type_checker::version_before_7_1;
-use crate::{Check, Documents, MappedLanguages, Tsc, TypeChecker};
+use crate::{Check, Documents, KeptCheckers, MappedLanguages, Tsc, TypeChecker};
 
 pub static EXTENSION: Extension = Extension {
     identifier: "typescript.check",
@@ -104,6 +105,7 @@ fn install(registry: &mut Registry, settings: &mut Settings) -> Result<(), CallE
         return Err(settings.missing(TASK, NEEDS_TYPE_CHECKER));
     }
     if let Some(tsc) = tsc.clone() {
+        registry.contribute::<KeptCheckers>(Arc::clone(&tsc.kept));
         registry.contribute::<ProjectFiles>((
             TASK,
             Box::new(move |registry: &Registry| {
