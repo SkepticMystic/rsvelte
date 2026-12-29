@@ -109,3 +109,29 @@ fn a_change_drops_the_facts_that_could_have_read_it() {
     });
     assert_eq!(reads, 1, "only the dropped fact is read again");
 }
+
+/// A directory's answer, which only its `config` file changes.
+struct Configured;
+
+impl FileFact for Configured {
+    type Output = ();
+
+    const NAME: &'static str = "configured";
+
+    fn read(_: &Path) {}
+
+    fn depends_on(path: &Path, changed: &Path) -> bool {
+        changed == path.join("config")
+    }
+}
+
+#[test]
+fn a_change_keeps_a_directory_s_fact_that_does_not_depend_on_it() {
+    let facts = FileFacts::default();
+    facts.get::<Configured>(Path::new("/p"));
+    assert_eq!(facts.invalidate(Path::new("/p/src/a.svelte")), 0);
+    assert_eq!(facts.invalidate(Path::new("/p/config")), 1);
+    facts.get::<Configured>(Path::new("/p"));
+    // The directory may be gone, whatever the fact depends on.
+    assert_eq!(facts.invalidate(Path::new("/p")), 1);
+}

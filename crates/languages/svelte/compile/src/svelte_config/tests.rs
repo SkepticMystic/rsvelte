@@ -332,3 +332,27 @@ fn a_svelte_config_may_be_typescript() {
         assert!(config.transpiles_typescript, "{name}");
     }
 }
+
+#[test]
+fn a_configuration_file_is_one_that_the_lookup_reads() {
+    let asked = std::cell::RefCell::new(Vec::new());
+    let config = super::in_directory(std::path::Path::new("/d"), |file| {
+        asked.borrow_mut().push(file.to_owned());
+        None
+    });
+    assert!(config.is_none());
+    for file in asked.into_inner() {
+        assert!(super::is_configuration(&file), "{}", file.display());
+    }
+    for name in [
+        "App.svelte",
+        "vite.config.json",
+        "config.js",
+        "svelte.config",
+    ] {
+        assert!(
+            !super::is_configuration(std::path::Path::new(name)),
+            "{name}"
+        );
+    }
+}

@@ -1,9 +1,9 @@
 //! The facts about a document's project that a host with a file system finds next to it, as
 //! `svelte-eslint-parser` and `eslint-plugin-svelte` find them.
 //!
-//! Each `package.json`, `svelte.config.*` and `vite.config.*` is a [`FileFact`] of its own path,
-//! so a run reads it once for all the documents below it, and a host that invalidates the path
-//! drops it alone.
+//! Each `package.json`, and each directory's `svelte.config.*` and `vite.config.*` together, is a
+//! [`FileFact`], so a run reads and evaluates it once for all the documents below it, and a host
+//! that invalidates the path of one of those files drops what was read from it alone.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -202,16 +202,20 @@ impl FileFact for InstalledKit {
     }
 }
 
-/// The text of a file that may hold the Svelte configuration; `None` when it is no file.
-struct ConfigSource;
+/// The Svelte configuration a directory holds, or why it cannot be read; `None` without one.
+struct DirectoryConfiguration;
 
-impl FileFact for ConfigSource {
-    type Output = Option<String>;
+impl FileFact for DirectoryConfiguration {
+    type Output = Option<Result<SvelteConfig, String>>;
 
-    const NAME: &'static str = "svelte.lint.svelte_config_file";
+    const NAME: &'static str = "svelte.lint.svelte_config_directory";
 
-    fn read(path: &Path) -> Self::Output {
-        std::fs::read_to_string(path).ok()
+    fn read(directory: &Path) -> Self::Output {
+        crate::svelte_config::in_directory(directory, |file| std::fs::read_to_string(file).ok())
+    }
+
+    fn depends_on(directory: &Path, changed: &Path) -> bool {
+        changed.parent() == Some(directory) && crate::svelte_config::is_configuration(changed)
     }
 }
 
@@ -277,11 +281,7 @@ pub fn svelte_config_near(files: &FileFacts, document: &Path) -> Result<SvelteCo
         .ancestors()
         .skip(1)
         .filter(|directory| directory.parent().is_some())
-        .find_map(|directory| {
-            crate::svelte_config::in_directory(directory, |file| {
-                (*files.get::<ConfigSource>(file)).clone()
-            })
-        })
+        .find_map(|directory| (*files.get::<DirectoryConfiguration>(directory)).clone())
         .unwrap_or_else(|| Ok(SvelteConfig::default()))
 }
 

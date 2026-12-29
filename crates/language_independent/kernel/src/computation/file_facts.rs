@@ -25,16 +25,29 @@ pub trait FileFact: 'static {
     /// Reads the fact. It must read nothing but `path` and what lies below it, since a change
     /// anywhere else keeps the answer.
     fn read(path: &Path) -> Self::Output;
+    /// Whether a change of `changed`, at or below `path`, can change the answer at `path`.
+    #[must_use]
+    fn depends_on(path: &Path, changed: &Path) -> bool {
+        _ = (path, changed);
+        true
+    }
 }
 
 type Answer = Arc<dyn Any + Send + Sync>;
 /// A slot the first asker fills while later askers of the same fact and path wait on it.
 type Slot = Arc<OnceLock<Answer>>;
 
+/// The answers of one [`FileFact`], by path.
+struct Answers {
+    paths: FxHashMap<PathBuf, Slot>,
+    /// The fact's [`FileFact::depends_on`].
+    depends_on: fn(&Path, &Path) -> bool,
+}
+
 /// The answers of [`FileFact`]s, by fact and then by path.
 #[derive(Default)]
 pub struct FileFacts {
-    facts: RwLock<FxHashMap<TypeIdentifier, FxHashMap<PathBuf, Slot>>>,
+    facts: RwLock<FxHashMap<TypeIdentifier, Answers>>,
 }
 
 impl std::fmt::Debug for FileFacts {
@@ -56,7 +69,7 @@ impl FileFacts {
             .read()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&fact)
-            .and_then(|paths| paths.get(path))
+            .and_then(|answers| answers.paths.get(path))
             .cloned();
         let slot = known.unwrap_or_else(|| {
             Arc::clone(
@@ -64,7 +77,11 @@ impl FileFacts {
                     .write()
                     .unwrap_or_else(PoisonError::into_inner)
                     .entry(fact)
-                    .or_default()
+                    .or_insert_with(|| Answers {
+                        paths: FxHashMap::default(),
+                        depends_on: F::depends_on,
+                    })
+                    .paths
                     .entry(path.to_owned())
                     .or_default(),
             )
@@ -79,15 +96,19 @@ impl FileFacts {
     }
 
     /// Drops every answer that could have read `changed`: those at `changed`, below it (it was a
-    /// directory) and at a directory that holds it. Returns how many it dropped.
+    /// directory) and at a directory that holds it, if the fact depends on it. Returns how many it
+    /// dropped.
     pub fn invalidate(&self, changed: &Path) -> usize {
         self.facts
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .values_mut()
-            .map(|paths| {
+            .map(|Answers { paths, depends_on }| {
                 let before = paths.len();
-                paths.retain(|path, _| !path.starts_with(changed) && !changed.starts_with(path));
+                paths.retain(|path, _| {
+                    !path.starts_with(changed)
+                        && !(changed.starts_with(path) && depends_on(path, changed))
+                });
                 before - paths.len()
             })
             .sum()

@@ -7,6 +7,20 @@ use super::{SvelteConfig, parse_file, parse_vite, vite};
 const VITE_EXTENSIONS: [&str; 6] = ["js", "mjs", "ts", "cjs", "mts", "cts"];
 const SVELTE_EXTENSIONS: [&str; 5] = ["js", "cjs", "mjs", "ts", "mts"];
 
+/// Whether [`in_directory`] reads a file with the name of `file`, if its directory has one.
+#[must_use]
+pub fn is_configuration(file: &Path) -> bool {
+    let name = file.file_name().and_then(|name| name.to_str());
+    let Some((stem, extension)) = name.and_then(|name| name.rsplit_once('.')) else {
+        return false;
+    };
+    match stem {
+        "vite.config" => VITE_EXTENSIONS.contains(&extension),
+        "svelte.config" => SVELTE_EXTENSIONS.contains(&extension),
+        _ => false,
+    }
+}
+
 /// The configuration of `directory`: the Svelte options its `vite.config.*` passes a plugin, else
 /// its `svelte.config.js`, `.cjs`, `.mjs`, `.ts` or `.mts`, in those orders.
 ///
