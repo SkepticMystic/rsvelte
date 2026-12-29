@@ -1,0 +1,528 @@
+diff -ruN -x .git a/apps/oxfmt/src/cli/service.rs b/apps/oxfmt/src/cli/service.rs
+--- a/apps/oxfmt/src/cli/service.rs	2026-12-29 15:46:50.429854536 +0000
++++ b/apps/oxfmt/src/cli/service.rs	2026-12-29 16:14:27.209354025 +0000
+@@ -50,11 +50,24 @@
+     /// Process entries as they are received from the channel
+     pub fn run_streaming(
+         &self,
+-        rx_entry: mpsc::Receiver<FormatPlan>,
++        rx_entry: mpsc::Receiver<Vec<FormatPlan>>,
+         tx_error: &DiagnosticSender,
+         tx_success: &mpsc::Sender<SuccessResult>,
+     ) {
+-        rx_entry.into_iter().par_bridge().for_each(|plan| {
++        rx_entry
++            .into_iter()
++            .par_bridge()
++            .for_each(|plans| self.format_batch(plans, tx_error, tx_success));
++    }
++
++    /// Format `plans`, which idle workers may take over one by one.
++    pub fn format_batch(
++        &self,
++        plans: Vec<FormatPlan>,
++        tx_error: &DiagnosticSender,
++        tx_success: &mpsc::Sender<SuccessResult>,
++    ) {
++        plans.into_par_iter().for_each(|plan| {
+             let start_time = matches!(self.format_mode, OutputMode::Check).then(Instant::now);
+ 
+             let path = Arc::clone(&plan.path);
+diff -ruN -x .git a/apps/oxfmt/src/cli/walk.rs b/apps/oxfmt/src/cli/walk.rs
+--- a/apps/oxfmt/src/cli/walk.rs	2026-12-29 15:46:50.430167005 +0000
++++ b/apps/oxfmt/src/cli/walk.rs	2026-12-29 16:16:06.600879134 +0000
+@@ -1,7 +1,7 @@
+ use std::{
+     ffi::OsStr,
+     path::{Path, PathBuf},
+-    sync::{Arc, OnceLock, mpsc},
++    sync::{Arc, OnceLock},
+ };
+ 
+ use fast_glob::glob_match;
+@@ -111,7 +111,7 @@
+         ignore_paths: &[PathBuf],
+         no_ignore: NoIgnoreKinds,
+         with_node_modules: bool,
+-        tx_entry: &mpsc::Sender<FormatPlan>,
++        submit: &Submit<'_>,
+         tx_error: &DiagnosticSender,
+     ) -> Result<(), String> {
+         let respect_gitignore = !no_ignore.vcs;
+@@ -194,9 +194,7 @@
+                 };
+ 
+                 directly_processed.insert(file.clone());
+-                if tx_entry.send(plan).is_err() {
+-                    break;
+-                }
++                submit(vec![plan]);
+             }
+         }
+ 
+@@ -242,7 +240,7 @@
+                 respect_config_ignores,
+             },
+             WalkSinks {
+-                tx_entry: tx_entry.clone(),
++                submit,
+                 tx_error: tx_error.clone(),
+                 fatal_error: Arc::clone(&fatal_error),
+             },
+@@ -317,15 +315,33 @@
+     fn matches(&self, path: &Path) -> bool {
+         self.concrete_dirs.iter().any(|dir| path.starts_with(dir))
+             || self.glob_patterns.iter().any(|(base, pattern)| {
+-                path.strip_prefix(base).is_ok_and(|relative| {
+-                    glob_match(pattern, relative.as_os_str().as_encoded_bytes())
+-                })
++                path.as_os_str().as_encoded_bytes().ends_with(literal_end(pattern).as_bytes())
++                    && path.strip_prefix(base).is_ok_and(|relative| {
++                        glob_match(pattern, relative.as_os_str().as_encoded_bytes())
++                    })
+             })
+     }
+ }
+ 
++/// What every path `pattern` matches ends with: the text after its last special character or separator.
++fn literal_end(pattern: &str) -> &str {
++    if pattern.starts_with('!') {
++        return "";
++    }
++    pattern.rsplit(['*', '?', '[', ']', '{', '}', '\\', '/']).next().unwrap_or_default()
++}
++
+ // ---
+ 
++/// Hands plans to the format workers.
++pub type Submit<'s> = dyn Fn(Vec<FormatPlan>) + Sync + 's;
++
++/// Files a visitor hands to the format workers at once: each hand-over may wake a worker, which costs about
++/// as much as formatting a small file.
++static BATCH: std::sync::LazyLock<usize> = std::sync::LazyLock::new(|| {
++    std::env::var("OXFMT_BATCH").ok().and_then(|n| n.parse().ok()).unwrap_or(16)
++});
++
+ /// Output channels shared across all visitors.
+ ///
+ /// `fatal_error` records the first error seen by any visitor:
+@@ -333,8 +349,8 @@
+ /// so the walk drops errors into this slot and the orchestrator drains it after the walk completes.
+ /// `OnceLock::set` ensures only the first writer wins.
+ #[derive(Clone)]
+-struct WalkSinks {
+-    tx_entry: mpsc::Sender<FormatPlan>,
++struct WalkSinks<'s> {
++    submit: &'s Submit<'s>,
+     tx_error: DiagnosticSender,
+     fatal_error: Arc<OnceLock<String>>,
+ }
+@@ -364,7 +380,7 @@
+     with_node_modules: bool,
+     filters: WalkFilters,
+     config_state: WalkConfigState,
+-    sinks: WalkSinks,
++    sinks: WalkSinks<'_>,
+ ) {
+     let Some(first_path) = target_paths.first() else {
+         return;
+@@ -439,14 +455,14 @@
+         .visit(&mut builder);
+ }
+ 
+-struct WalkVisitorBuilder {
++struct WalkVisitorBuilder<'s> {
+     cwd: Arc<Path>,
+     filters: WalkFilters,
+     config_state: WalkConfigState,
+-    sinks: WalkSinks,
++    sinks: WalkSinks<'s>,
+ }
+ 
+-impl<'s> ignore::ParallelVisitorBuilder<'s> for WalkVisitorBuilder {
++impl<'s> ignore::ParallelVisitorBuilder<'s> for WalkVisitorBuilder<'s> {
+     fn build(&mut self) -> Box<dyn ignore::ParallelVisitor + 's> {
+         Box::new(WalkVisitor {
+             cwd: Arc::clone(&self.cwd),
+@@ -454,20 +470,27 @@
+             config_state: self.config_state.clone(),
+             sinks: self.sinks.clone(),
+             scope_cache: FxHashMap::default(),
++            current: None,
++            batch: Vec::new(),
+         })
+     }
+ }
+ 
+-struct WalkVisitor {
++struct WalkVisitor<'s> {
+     cwd: Arc<Path>,
+     filters: WalkFilters,
+     config_state: WalkConfigState,
+-    sinks: WalkSinks,
++    sinks: WalkSinks<'s>,
+     /// Visitor-local cache: parent dir → (resolved scope, parent_ignored flag).
+     scope_cache: FxHashMap<PathBuf, (Arc<ConfigResolver>, bool)>,
++    /// The parent dir of the last file with its `scope_cache` entry:
++    /// most files come right after one of the same dir.
++    current: Option<(PathBuf, Arc<ConfigResolver>, bool)>,
++    /// Plans not submitted yet, see [`BATCH`].
++    batch: Vec<FormatPlan>,
+ }
+ 
+-impl WalkVisitor {
++impl WalkVisitor<'_> {
+     /// Record the first fatal error seen by any visitor.
+     fn record_fatal(&self, err: String) {
+         let _ = self.sinks.fatal_error.set(err);
+@@ -580,15 +603,16 @@
+     /// - Resolve scope for `path`
+     /// - Apply scope-local `ignorePatterns` / glob / file type filters
+     /// - Dispatch to format workers
+-    fn dispatch_format(&mut self, path: &Path) -> ignore::WalkState {
+-        let parent = path.parent().expect("walk yields absolute paths");
+-
+-        if let Err(err) = self.ensure_scope_cached(parent) {
+-            self.record_fatal(err);
+-            return ignore::WalkState::Quit;
++    fn dispatch_format(&mut self, path: &Path, parent: &Path) -> ignore::WalkState {
++        if !self.current.as_ref().is_some_and(|(dir, ..)| dir.as_os_str() == parent.as_os_str()) {
++            if let Err(err) = self.ensure_scope_cached(parent) {
++                self.record_fatal(err);
++                return ignore::WalkState::Quit;
++            }
++            let (resolver, parent_ignored) = &self.scope_cache[parent];
++            self.current = Some((parent.to_path_buf(), Arc::clone(resolver), *parent_ignored));
+         }
+-
+-        let (resolver, parent_ignored) = &self.scope_cache[parent];
++        let Some((_, resolver, parent_ignored)) = &self.current else { unreachable!() };
+ 
+         // Scope-local `ignorePatterns`:
+         // - parent dir (cached) catches directory patterns like `lib`
+@@ -608,15 +632,24 @@
+             return ignore::WalkState::Continue;
+         };
+ 
+-        if self.sinks.tx_entry.send(plan).is_err() {
+-            return ignore::WalkState::Quit;
++        self.batch.push(plan);
++        if self.batch.len() >= *BATCH {
++            (self.sinks.submit)(std::mem::take(&mut self.batch));
+         }
+ 
+         ignore::WalkState::Continue
+     }
+ }
+ 
+-impl ignore::ParallelVisitor for WalkVisitor {
++impl Drop for WalkVisitor<'_> {
++    fn drop(&mut self) {
++        if !self.batch.is_empty() && self.sinks.fatal_error.get().is_none() {
++            (self.sinks.submit)(std::mem::take(&mut self.batch));
++        }
++    }
++}
++
++impl ignore::ParallelVisitor for WalkVisitor<'_> {
+     fn visit(&mut self, entry: Result<ignore::DirEntry, ignore::Error>) -> ignore::WalkState {
+         let entry = match entry {
+             Ok(e) => e,
+@@ -665,7 +698,7 @@
+             return ignore::WalkState::Continue;
+         }
+ 
+-        self.dispatch_format(&path)
++        self.dispatch_format(&path, parent)
+     }
+ }
+ 
+diff -ruN -x .git a/apps/oxfmt/src/cli/walk_runner.rs b/apps/oxfmt/src/cli/walk_runner.rs
+--- a/apps/oxfmt/src/cli/walk_runner.rs	2026-12-29 15:46:50.430296290 +0000
++++ b/apps/oxfmt/src/cli/walk_runner.rs	2026-12-29 16:14:27.210505559 +0000
+@@ -140,7 +140,7 @@
+         };
+ 
+         // Shared channel for format entries from all scopes
+-        let (tx_entry, rx_entry) = mpsc::channel::<FormatPlan>();
++        let (tx_entry, rx_entry) = mpsc::channel::<Vec<FormatPlan>>();
+         // Collect format results (changed paths or unchanged count)
+         let (tx_success, rx_success) = mpsc::channel();
+         // Diagnostic from formatting service
+@@ -161,41 +161,49 @@
+         // Clone `tx_error` so both the walk threads and the format service can report errors
+         let tx_error_for_format = tx_error.clone();
+ 
+-        // Spawn formatting service on a dedicated thread so it doesn't occupy the rayon pool.
+-        // It just blocks on `rx_entry` waiting for entries; `par_bridge()` inside still uses rayon.
+-        std::thread::spawn(move || {
+-            let format_service =
+-                FormatService::new(cwd_for_format, format_mode, source_formatter, num_of_threads);
+-            format_service.run_streaming(rx_entry, &tx_error_for_format, &tx_success);
+-        });
+-
+-        // Run scoped walks (root + nested) sends entries to `tx_entry` and errors to `tx_error`.
+-        // Manually drop after the walk to signal the formatting service that no more entries will be sent.
++        // Run scoped walks (root + nested) sends entries to `submit` and errors to `tx_error`.
+         let walker = match ScopedWalker::new(cwd, &paths) {
+             Ok(walker) => walker,
+             Err(err) => {
+-                drop(tx_entry);
+-                drop(tx_error);
+                 utils::print_and_flush(stderr, &format!("{err}\n"));
+                 return CliRunResult::InvalidOptionConfig;
+             }
+         };
+-        let any_config_found = match walker.run(
+-            &config_scopes,
+-            &resolved_ignore_paths,
+-            ignore_options.no_ignore,
+-            ignore_options.with_node_modules,
+-            &tx_entry,
+-            &tx_error,
+-        ) {
+-            Ok(()) => {
+-                drop(tx_entry);
+-                drop(tx_error);
+-                config_scopes.any_config_found()
+-            }
++        let format_service =
++            FormatService::new(cwd_for_format, format_mode, source_formatter, num_of_threads);
++        let walk = |submit: &super::walk::Submit<'_>| {
++            walker.run(
++                &config_scopes,
++                &resolved_ignore_paths,
++                ignore_options.no_ignore,
++                ignore_options.with_node_modules,
++                submit,
++                &tx_error,
++            )
++        };
++        let walked = if env::var_os("OXFMT_CHANNEL").is_some() {
++            std::thread::spawn(move || {
++                format_service.run_streaming(rx_entry, &tx_error_for_format, &tx_success);
++            });
++            let walked = walk(&|plans| drop(tx_entry.send(plans)));
++            drop(tx_entry);
++            walked
++        } else {
++            let walked = rayon::in_place_scope(|scope| {
++                let (service, tx_error, tx_success) =
++                    (&format_service, &tx_error_for_format, &tx_success);
++                walk(&|plans| {
++                    scope.spawn(move |_| service.format_batch(plans, tx_error, tx_success));
++                })
++            });
++            drop(tx_success);
++            drop(tx_error_for_format);
++            walked
++        };
++        drop(tx_error);
++        let any_config_found = match walked {
++            Ok(()) => config_scopes.any_config_found(),
+             Err(err) => {
+-                drop(tx_entry);
+-                drop(tx_error);
+                 let mut msg = format!("Failed to parse configuration.\n{err}\n");
+                 // Nested configs are loaded lazily during the walk,
+                 // so by the time a load failure surfaces some files in unaffected scopes may already have been written.
+diff -ruN -x .git a/crates/oxc_formatter_core/src/format_element/mod.rs b/crates/oxc_formatter_core/src/format_element/mod.rs
+--- a/crates/oxc_formatter_core/src/format_element/mod.rs	2026-12-29 15:46:50.661530036 +0000
++++ b/crates/oxc_formatter_core/src/format_element/mod.rs	2026-12-29 16:13:37.017797922 +0000
+@@ -385,7 +385,7 @@
+ 
+ /// Every byte in `0x20..=0x7E` is a single-width ASCII character,
+ /// so display width equals byte length and the text is guaranteed single-line.
+-fn is_all_printable_ascii(s: &str) -> bool {
++pub(crate) fn is_all_printable_ascii(s: &str) -> bool {
+     // Without an early exit, so that it vectorizes
+     s.bytes().fold(true, |all, b| all & matches!(b, 0x20..=0x7e))
+ }
+diff -ruN -x .git a/crates/oxc_formatter_core/src/printer/mod.rs b/crates/oxc_formatter_core/src/printer/mod.rs
+--- a/crates/oxc_formatter_core/src/printer/mod.rs	2026-12-29 15:46:50.662843491 +0000
++++ b/crates/oxc_formatter_core/src/printer/mod.rs	2026-12-29 16:13:37.017026967 +0000
+@@ -18,6 +18,7 @@
+     format_element::{
+         TextWidth,
+         flat::{Analyzer, Flat, FlatTag, ends_group_at},
++        is_all_printable_ascii,
+         tag::{Group, Prefix},
+         text_width,
+     },
+@@ -974,7 +975,7 @@
+         if !self.state.line_has_content && self.state.pending_indent.prefix.is_some() {
+             self.emit_prefix_chain(self.state.pending_indent, true);
+         }
+-        self.print_char('\n');
++        self.print_newline();
+         self.state.pending_indent = next;
+     }
+ 
+@@ -1088,14 +1089,17 @@
+                             self.print_literal_line(root);
+                             if !line.is_empty() {
+                                 self.flush_pending_indention_and_space();
+-                                for char in line.chars() {
+-                                    self.print_char(char);
+-                                }
++                                self.print_line_content(line);
+                             }
+                         }
+                     } else {
+-                        for char in remaining.chars() {
+-                            self.print_char(char);
++                        for (i, line) in remaining.split('\n').enumerate() {
++                            if i > 0 {
++                                self.print_newline();
++                            }
++                            if !line.is_empty() {
++                                self.print_line_content(line);
++                            }
+                         }
+                     }
+                 } else {
+@@ -1108,30 +1112,28 @@
+         self.state.has_empty_line = false;
+     }
+ 
+-    fn print_char(&mut self, char: char) {
+-        if char == '\n' {
+-            // SAFETY: `line_ending` is one of `\n`, `\r\n` or `\r`, all valid ASCII sequences
+-            unsafe {
+-                self.state.buffer.print_bytes_unchecked(self.options.line_ending.as_bytes());
+-            }
+-
+-            self.state.line_width = 0;
+-            self.state.line_has_content = false;
++    /// Prints `line`, which is not empty and holds no line break, as a continuation of the current line.
++    fn print_line_content(&mut self, line: &str) {
++        self.state.buffer.print_str(line);
++        self.state.line_has_content = true;
++        self.state.line_width += if is_all_printable_ascii(line) {
++            line.len()
+         } else {
+-            self.state.line_has_content = true;
+-            let char_width = if char == '\t' {
+-                // SAFETY: `'\t'` is an valid ASCII character
+-                unsafe {
+-                    self.state.buffer.print_byte_unchecked(b'\t');
+-                }
+-                self.options.indent_width().value() as usize
+-            } else {
+-                self.state.buffer.print_char(char);
+-                char.width().unwrap_or(0)
+-            };
++            let tab_width = self.options.indent_width().value() as usize;
++            line.chars()
++                .map(|char| if char == '\t' { tab_width } else { char.width().unwrap_or(0) })
++                .sum::<usize>()
++        };
++    }
+ 
+-            self.state.line_width += char_width;
++    #[inline]
++    fn print_newline(&mut self) {
++        // SAFETY: `line_ending` is one of `\n`, `\r\n` or `\r`, all valid ASCII sequences
++        unsafe {
++            self.state.buffer.print_bytes_unchecked(self.options.line_ending.as_bytes());
+         }
++        self.state.line_width = 0;
++        self.state.line_has_content = false;
+     }
+ }
+ 
+diff -ruN -x .git a/crates/oxc_formatter_core/src/spec/string.rs b/crates/oxc_formatter_core/src/spec/string.rs
+--- a/crates/oxc_formatter_core/src/spec/string.rs	2026-12-29 15:46:50.664272127 +0000
++++ b/crates/oxc_formatter_core/src/spec/string.rs	2026-12-29 16:13:14.153906179 +0000
+@@ -17,59 +17,56 @@
+     preferred_quote: u8,
+     quotes_will_change: bool,
+ ) -> Cow<'_, str> {
+-    // Most strings have no byte to rewrite: find the first one all at once
+-    let Some(first) = memchr::memchr3(b'\\', b'\r', preferred_quote, raw_content.as_bytes()) else {
+-        return Cow::Borrowed(raw_content);
++    let bytes = raw_content.as_bytes();
++    // Only these bytes decide anything: jump from one to the next
++    let next_special = |from: usize| {
++        memchr::memchr3(b'\\', b'\r', preferred_quote, &bytes[from..]).map(|found| from + found)
+     };
+     let alternate_quote = if preferred_quote == b'"' { b'\'' } else { b'"' };
+     let mut reduced_string = String::new();
+     let mut copy_start = 0;
+-    let mut bytes = raw_content.bytes().enumerate().skip(first).peekable();
+-    while let Some((byte_index, byte)) = bytes.next() {
+-        match byte {
+-            // If the next character is escaped
++    let mut from = 0;
++    while let Some(index) = next_special(from) {
++        from = index + 1;
++        match bytes[index] {
+             b'\\' => {
+-                if let Some(&(escaped_index, escaped)) = bytes.peek() {
+-                    if escaped == b'\r' {
+-                        bytes.next(); // consume the \r
+-                        // Copy up to (not including) the \r
+-                        reduced_string.push_str(&raw_content[copy_start..escaped_index]);
+-                        if bytes.next_if(|(_, b)| *b == b'\n').is_some() {
+-                            // \\\r\n -> keep \\ and \n, skip \r
+-                            // The \n will be included when we copy from copy_start
+-                        } else {
+-                            // \\\r -> convert \r to \n
+-                            reduced_string.push('\n');
+-                        }
+-                        copy_start = escaped_index + 1;
+-                    } else if quotes_will_change && escaped == alternate_quote {
+-                        bytes.next(); // consume the escaped character
+-                        // Unescape alternate quotes if quotes are changing
+-                        reduced_string.push_str(&raw_content[copy_start..byte_index]);
+-                        copy_start = escaped_index;
++                let Some(&escaped) = bytes.get(from) else { break };
++                from += 1;
++                if escaped == b'\r' {
++                    // Copy up to (not including) the \r
++                    reduced_string.push_str(&raw_content[copy_start..index + 1]);
++                    copy_start = from;
++                    if bytes.get(from) == Some(&b'\n') {
++                        // \\\r\n -> keep \\ and \n, skip \r
++                        // The \n will be included when we copy from copy_start
++                        from += 1;
+                     } else {
+-                        bytes.next(); // consume the escaped character
++                        // \\\r -> convert \r to \n
++                        reduced_string.push('\n');
+                     }
++                } else if quotes_will_change && escaped == alternate_quote {
++                    // Unescape alternate quotes if quotes are changing
++                    reduced_string.push_str(&raw_content[copy_start..index]);
++                    copy_start = index + 1;
+                 }
+             }
+             // Normalize \r\n and \r to \n
+             b'\r' => {
+-                reduced_string.push_str(&raw_content[copy_start..byte_index]);
+-                if bytes.next_if(|(_, b)| *b == b'\n').is_some() {
++                reduced_string.push_str(&raw_content[copy_start..index]);
++                copy_start = from;
++                if bytes.get(from) == Some(&b'\n') {
+                     // \r\n -> skip \r, the \n will be included when we copy from copy_start
++                    from += 1;
+                 } else {
+                     // Single \r -> convert to \n
+                     reduced_string.push('\n');
+                 }
+-                copy_start = byte_index + 1;
+             }
++            // Escape unescaped preferred-quote occurrences.
+             _ => {
+-                // Escape unescaped preferred-quote occurrences.
+-                if byte == preferred_quote {
+-                    reduced_string.push_str(&raw_content[copy_start..byte_index]);
+-                    reduced_string.push('\\');
+-                    copy_start = byte_index;
+-                }
++                reduced_string.push_str(&raw_content[copy_start..index]);
++                reduced_string.push('\\');
++                copy_start = index;
+             }
+         }
+     }
