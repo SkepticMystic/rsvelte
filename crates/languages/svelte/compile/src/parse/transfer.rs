@@ -18,6 +18,7 @@
 //! objects have are numbered across the trees a thread writes, until it starts again with a new
 //! epoch, so that a reader learns each one's keys once.
 
+use std::hash::BuildHasher;
 use std::sync::Arc;
 
 use oxc_data_structures::code_buffer::{CodeBuffer, IndentChar};
@@ -66,6 +67,8 @@ const LARGEST: u32 = u32::MAX >> 3;
 const NONE: u32 = u32::MAX;
 /// The size the small tables of a tree start at.
 const SMALL: usize = 64;
+/// How many slots remember a literal, so that a repeat of it is not written again.
+const RECENT: usize = 256;
 
 const fn tagged(number: u32, tag: u32) -> u32 {
     assert!(number <= LARGEST, "a tree too large for its tokens");
@@ -105,6 +108,9 @@ pub(super) struct Builder {
     staging: CodeBuffer,
     literals: String,
     literal_starts: Vec<u32>,
+    /// The last literal of each hash slot, or `u32::MAX`. [`Self::truncate`] may have taken it
+    /// back since, so only its text tells.
+    recent: [u32; RECENT],
     /// Each type's index, by its text: where the linker puts a constant differs between builds.
     kinds: FxHashMap<&'static str, u32>,
     kind_places: Places,
@@ -119,15 +125,16 @@ impl Builder {
     /// A builder for the tree of a component of `source_length` bytes, sized so that most of its
     /// tables grow once or not at all.
     pub(super) fn new(source_length: usize) -> Self {
-        // Measured over the corpus: half as many tokens again as bytes, as many bytes of
-        // literals, and a literal for every ten bytes.
-        let mut literals = String::with_capacity(source_length + source_length / 2);
+        // Measured over the corpus: half as many tokens again as bytes, fewer bytes of literals
+        // than bytes, and a literal for every twenty.
+        let mut literals = String::with_capacity(source_length);
         literals.push('[');
         Self {
             tokens: Vec::with_capacity(source_length + source_length / 2),
             staging: CodeBuffer::new(),
             literals,
             literal_starts: Vec::with_capacity(source_length / 16),
+            recent: [u32::MAX; RECENT],
             kinds: FxHashMap::with_capacity_and_hasher(SMALL, rustc_hash::FxBuildHasher),
             kind_places: Places::new(),
             kind_names: Vec::with_capacity(SMALL),
@@ -182,8 +189,19 @@ impl Builder {
         self.value(token);
     }
 
+    /// The token of a literal, which most often repeats one: a name, or a text as written and as
+    /// decoded.
     fn literal_token(&mut self, json: &str) -> u32 {
+        let slot = rustc_hash::FxBuildHasher.hash_one(json) as usize % RECENT;
+        let recent = self.recent[slot];
+        if let Some(&start) = self.literal_starts.get(recent as usize)
+            && (self.literals[start as usize..].strip_prefix(json))
+                .is_some_and(|rest| rest.starts_with(','))
+        {
+            return tagged(recent, LITERAL);
+        }
         let index = self.literal_starts.len() as u32;
+        self.recent[slot] = index;
         self.literal_starts.push(self.literals.len() as u32);
         self.literals.push_str(json);
         self.literals.push(',');
