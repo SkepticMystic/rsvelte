@@ -1,0 +1,29 @@
+[workspace]
+[package]
+name = "tc"
+version = "0.0.0"
+edition = "2024"
+[[bin]]
+name = "rsvelte"
+path = "src/main.rs"
+[[bin]]
+name = "rsvelte-content-mapper"
+path = "@WT@/crates/hosts/content_mapper/src/main.rs"
+[dependencies]
+rsvelte_kernel = { path = "@WT@/crates/language_independent/kernel" }
+rsvelte_plugin_interface = { path = "@WT@/crates/language_independent/plugin_interface" }
+rsvelte_typescript_check = { path = "@WT@/crates/languages/typescript/check" }
+rsvelte_svelte_check = { path = "@WT@/crates/languages/svelte/check" }
+rsvelte_vue_check = { path = "@WT@/crates/languages/vue/check" }
+rsvelte_svelte_typescript_projection = { path = "@WT@/crates/languages/svelte/typescript_projection" }
+rsvelte_typescript_content_mapper = { path = "@WT@/crates/languages/typescript/content_mapper" }
+rayon = "1.12.0"
+ignore = "0.4.25"
+libc = "0.2.191"
+serde_json = { version = "1", features = ["raw_value"] }
+[patch.crates-io]
+oxc_allocator = { git = "https://github.com/baseballyama/oxc", rev = "079a86fc129c87c7b80bb345e7360fec50f84ce2" }
+[profile.release]
+debug = "line-tables-only"
+codegen-units = 16
+lto = false

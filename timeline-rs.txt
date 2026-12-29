@@ -1,0 +1,52 @@
+      0       0      0  rsvelte root_files
+      8      18     10  tsc:14187 initialize sent=4 got=75
+     18    1848   1830  tsc:14187 createSnapshot sent=781 got=277334
+   1855    2573    718  tsc:14187 createSnapshot sent=202274 got=471424
+   2574    2626     51  tsc:14187 release sent=14 got=4
+   2626    2634      8  tsc:14187 getSourceFileNames sent=26 got=697354
+   2642    2659     18  tsc:14187 parseConfigFile sent=57 got=81460
+   2659    2662      3  tsc:14187 getSourceFileNames sent=26 got=697354
+   2674    2753     80  tsc:14187 release sent=14 got=4
+   2753    2753      0  rsvelte listed 1668 files
+   2973    2973      0  rsvelte check_with
+   3053    3053      0  rsvelte layer done
+   3071    4250   1179  tsc:14187 createSnapshot sent=2979807 got=198057
+   4262    4598    336  tsc:14187 createSnapshot sent=3191401 got=392126
+   4598    4617     19  tsc:14187 release sent=14 got=4
+   4618    4620      2  tsc:14187 getSourceFileNames sent=26 got=697354
+   4625    4627      2  tsc:14187 getSemanticDiagnostics sent=166 got=1158
+   4627    4629      2  tsc:14187 getSourceFileNames sent=26 got=697354
+   4636    4673     37  tsc:14187 release sent=14 got=4
+   4673    4673      0  rsvelte own_project done, untyped Packages external 0 modules None
+   4675    4675      0  rsvelte opened false resolve false faces 0 adds_roots true left.open Some(2.624092542s)
+   4676    4682      6  tsc:14221 initialize sent=4 got=75
+   4687    6290   1603  tsc:14187 createSnapshot sent=3407177 got=396251
+   4693    7550   2857  tsc:14221 createSnapshot sent=3407177 got=396251
+   6291    6292      1  tsc:14187 getProgramDiagnostics sent=26 got=2
+   6292    6301      9  tsc:14187 getSyntacticDiagnostics sent=140917 got=2
+   6302    7778   1477  tsc:14187 getSemanticDiagnostics sent=28885 got=479
+   7550    8026    476  tsc:14221 getSemanticDiagnostics sent=28272 got=83291
+   7778    8074    295  tsc:14187 getSemanticDiagnostics sent=21869 got=95078
+   8026    8109     82  tsc:14221 getSemanticDiagnostics sent=16454 got=61167
+   8074    8136     62  tsc:14187 getSemanticDiagnostics sent=11959 got=51048
+   8109    8198     89  tsc:14221 getSemanticDiagnostics sent=8245 got=18616
+   8136    8270    135  tsc:14187 getSemanticDiagnostics sent=6382 got=13205
+   8198    8334    136  tsc:14221 getSemanticDiagnostics sent=4261 got=3639
+   8270    8334     64  tsc:14187 getSemanticDiagnostics sent=3542 got=7377
+   8334    8362     28  tsc:14221 getSemanticDiagnostics sent=3117 got=12852
+   8334    8383     49  tsc:14187 getSemanticDiagnostics sent=2264 got=16828
+   8362    8364      2  tsc:14221 getSemanticDiagnostics sent=1688 got=7210
+   8364    8365      1  tsc:14221 getSemanticDiagnostics sent=1276 got=5210
+   8365    8365      0  tsc:14221 getSemanticDiagnostics sent=974 got=3984
+   8365    8370      5  tsc:14221 getSemanticDiagnostics sent=601 got=808
+   8370    8378      7  tsc:14221 getSemanticDiagnostics sent=524 got=808
+   8378    8379      2  tsc:14221 getSemanticDiagnostics sent=325 got=2
+   8379    8386      7  tsc:14221 getSemanticDiagnostics sent=253 got=2
+   8383    8384      1  tsc:14187 getSemanticDiagnostics sent=183 got=2
+   8384    8397     13  tsc:14187 getSemanticDiagnostics sent=185 got=2
+   8386    8386      0  tsc:14221 getSemanticDiagnostics sent=128 got=2
+   8386    8386      0  tsc:14221 getSemanticDiagnostics sent=122 got=2
+   8386    8387      0  tsc:14221 getSemanticDiagnostics sent=119 got=2
+   8387    8387      0  tsc:14221 getSemanticDiagnostics sent=117 got=2
+   8398    8398      0  rsvelte checked
+   8406    8406      0  rsvelte findings
