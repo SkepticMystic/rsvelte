@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -288,6 +289,25 @@ fn a_file_of_two_folders_keeps_the_errors_that_one_of_them_finds() {
         );
         published(&mut client, &loose, |d| has_type_errors(d) == is_wrong);
         published(&mut client, &strict, has_type_errors);
+    }
+    assert_eq!(client.exit(), Some(0));
+}
+
+#[test]
+fn changes_without_a_pause_do_not_put_a_check_off_for_ever() {
+    let root = project(RIGHT);
+    let (mut client, _) = Client::start_with(&root, false, &["--no-typescript"]);
+    let app = root.join("src/App.svelte");
+    // Another program writes a file the editor watches, again and again.
+    let watched = json!({ "changes": [{ "uri": uri(&app), "type": 2 }] });
+    let start = std::time::Instant::now();
+    let is_checked = |client: &Client| {
+        (client.waiting().iter()).any(|n| n["method"] == "textDocument/publishDiagnostics")
+    };
+    while !is_checked(&client) {
+        assert!(start.elapsed() < Duration::from_secs(30), "no check");
+        client.notify("workspace/didChangeWatchedFiles", &watched);
+        client.receive_for(Duration::from_millis(100));
     }
     assert_eq!(client.exit(), Some(0));
 }

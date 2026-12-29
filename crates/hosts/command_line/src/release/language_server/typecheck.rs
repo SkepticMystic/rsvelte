@@ -11,6 +11,7 @@ use std::time::Duration;
 use oxc_language_server::uri_utils::{file_path_to_uri, uri_to_file_path};
 use rsvelte_kernel::diagnostics::{Diagnostic as Found, Severity};
 use tokio::sync::Notify;
+use tokio::time::timeout;
 use tower_lsp_server::gen_lsp_types::{
     Code, Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
     DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
@@ -25,8 +26,10 @@ use super::plugins::{Current, Level, Plugins};
 use crate::commands::typecheck::{self, Checked};
 use crate::configuration;
 
-/// How long the check waits after a change, so that typing checks once, not once per key.
+/// How long nothing changes before a check, so that typing checks once, not once per key.
 const PAUSE: Duration = Duration::from_millis(200);
+/// How long after the first change a check begins, though changes go on.
+const LONGEST: Duration = Duration::from_secs(5);
 
 pub(super) struct TypeCheck {
     client: Client,
@@ -173,8 +176,15 @@ async fn check_on_change(client: Client, state: Arc<State>, mut plugins: Current
             () = state.changed.notified() => {}
             Ok(()) = plugins.changed() => state.show_all(),
         }
-        // A change in the pause joins this check.
-        tokio::time::sleep(PAUSE).await;
+        // A change in the pause joins this check, and the pause starts again.
+        let typing = async {
+            while timeout(PAUSE, state.changed.notified()).await.is_ok() {
+                if state.stopped.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        };
+        drop(timeout(LONGEST, typing).await);
         if state.stopped.load(Ordering::Relaxed) {
             return;
         }
