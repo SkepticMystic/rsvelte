@@ -1,0 +1,1 @@
+{"plugins": ["typescript", "import", "unicorn"], "categories": {"correctness": "warn", "suspicious": "warn", "perf": "warn", "style": "warn", "pedantic": "warn", "restriction": "warn"}, "env": {"browser": true, "node": true, "es2024": true}, "globals": {"foo": "readonly", "window": "off"}, "rules": {}}
