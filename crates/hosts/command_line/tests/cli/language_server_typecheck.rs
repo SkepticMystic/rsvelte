@@ -76,6 +76,10 @@ fn of(source: &str, diagnostics: &[Value]) -> Vec<(u64, u64, Value, String)> {
         .collect()
 }
 
+fn has_type_errors(diagnostics: &[Value]) -> bool {
+    diagnostics.iter().any(|d| d["source"] == "ts")
+}
+
 /// The diagnostics of the next publication for `uri` that `done` accepts.
 pub(crate) fn published(
     client: &mut Client,
@@ -87,6 +91,22 @@ pub(crate) fn published(
         let diagnostics = parameters["diagnostics"].as_array().expect("diagnostics");
         if parameters["uri"] == uri && done(diagnostics) {
             return diagnostics.clone();
+        }
+    }
+}
+
+/// Waits for [`published`], with nothing published for `other` before.
+pub(crate) fn published_without(
+    client: &mut Client,
+    uri: &str,
+    other: &str,
+    done: impl Fn(&[Value]) -> bool,
+) {
+    loop {
+        let next = client.notification("textDocument/publishDiagnostics");
+        assert_ne!(next["uri"], other, "{next}");
+        if next["uri"] == uri && done(next["diagnostics"].as_array().expect("diagnostics")) {
+            return;
         }
     }
 }
@@ -109,7 +129,6 @@ fn type_errors_are_the_ones_rsvelte_typecheck_prints_for_the_editors_text() {
     let app = root.join("src/App.svelte");
     // The unsaved text has the error the disk's has not.
     client.open(&app, WRONG);
-    let has_type_errors = |d: &[Value]| d.iter().any(|d| d["source"] == "ts");
     let found = published(&mut client, &uri(&app), has_type_errors);
     let expected = typechecked(&saved, "src/App.svelte");
     assert!(!expected.is_empty(), "the oracle finds the error");
@@ -143,5 +162,132 @@ fn the_lint_and_the_type_check_of_a_file_are_published_together() {
     // The lint's next publication keeps the type check's errors, and the reverse.
     change(&mut client, &app, 2, RIGHT);
     published(&mut client, &uri(&app), |d| sources(d) == ["oxc"]);
+    assert_eq!(client.exit(), Some(0));
+}
+
+#[test]
+fn a_check_publishes_only_the_files_whose_errors_changed() {
+    let root = project(RIGHT);
+    let (mut client, _) = Client::start(&root, false);
+    let (app, wrong) = (root.join("src/App.svelte"), uri(&root.join("src/wrong.ts")));
+    client.open(&app, RIGHT);
+    published(&mut client, &wrong, has_type_errors);
+    // `src/wrong.ts` sorts after `src/App.svelte`, so what a check says of it comes later.
+    for (version, text) in [(2, WRONG), (3, RIGHT)] {
+        change(&mut client, &app, version, text);
+        published_without(&mut client, &uri(&app), &wrong, |d| {
+            has_type_errors(d) == (text == WRONG)
+        });
+    }
+    assert_eq!(client.exit(), Some(0));
+}
+
+/// Neovim drops the errors of a document that closes, and knows a file by any spelling of its URI.
+#[test]
+fn the_errors_of_a_document_are_published_again_once_it_opens_or_closes() {
+    let root = project(WRONG);
+    let (mut client, _) = Client::start(&root, false);
+    let app = uri(&root.join("src/App.svelte"));
+    published(&mut client, &app, has_type_errors);
+    for spelling in ["App.svelte", "%41pp.svelte", "App.svelte"] {
+        let opened = app.replace("App.svelte", spelling);
+        let document =
+            json!({ "uri": opened, "languageId": "svelte", "version": 1, "text": WRONG });
+        client.notify("textDocument/didOpen", &json!({ "textDocument": document }));
+        published(&mut client, &opened, has_type_errors);
+        client.notify(
+            "textDocument/didClose",
+            &json!({ "textDocument": document }),
+        );
+        published(&mut client, &app, has_type_errors);
+    }
+    // A branch switch may take the file away for the moment it closes.
+    let file = root.join("src/App.svelte");
+    client.open(&file, WRONG);
+    published(&mut client, &app, has_type_errors);
+    std::fs::remove_file(&file).expect("remove");
+    let closed = json!({ "textDocument": { "uri": app } });
+    client.notify("textDocument/didClose", &closed);
+    std::fs::write(&file, WRONG).expect("write");
+    let changed = json!({ "changes": [{ "uri": app, "type": 1 }] });
+    client.notify("workspace/didChangeWatchedFiles", &changed);
+    published(&mut client, &app, has_type_errors);
+    assert_eq!(client.exit(), Some(0));
+}
+
+/// An editor drops an error with the text it marks. One that asks for the lint gets no other
+/// publication.
+#[test]
+fn an_error_in_a_text_that_is_typed_again_is_published_again() {
+    let root = project(WRONG);
+    let (mut client, _) = Client::start(&root, true);
+    let (app, wrong) = (root.join("src/App.svelte"), uri(&root.join("src/wrong.ts")));
+    client.open(&app, WRONG);
+    published(&mut client, &wrong, has_type_errors);
+    change(
+        &mut client,
+        &app,
+        2,
+        &WRONG.replace("n: number", ": number"),
+    );
+    change(&mut client, &app, 3, WRONG);
+    published_without(&mut client, &uri(&app), &wrong, has_type_errors);
+    assert_eq!(client.exit(), Some(0));
+}
+
+/// An editor says nothing of the errors it drops when it closes a file that it does not sync.
+#[test]
+fn every_error_is_published_again_after_anything_but_an_edit() {
+    let root = project(RIGHT);
+    let (mut client, _) = Client::start(&root, true);
+    let (app, wrong) = (root.join("src/App.svelte"), root.join("src/wrong.ts"));
+    let saved = json!({ "textDocument": { "uri": uri(&app) } });
+    let changed = json!({ "changes": [{ "uri": uri(&app), "type": 2 }] });
+    published(&mut client, &uri(&wrong), has_type_errors);
+    client.notify("textDocument/didSave", &saved);
+    published(&mut client, &uri(&wrong), has_type_errors);
+    client.notify("workspace/didChangeWatchedFiles", &changed);
+    published(&mut client, &uri(&wrong), has_type_errors);
+    assert_eq!(client.exit(), Some(0));
+}
+
+/// An editor may show the errors of both URIs of a file in one place, which either of them clears.
+#[cfg(unix)]
+#[test]
+fn a_file_of_two_folders_keeps_the_errors_that_one_of_them_finds() {
+    let config = typecheck_config(&rsvelte_test_harness::content_mapper());
+    let loose = TSCONFIG.replace("\"strict\":true", "\"strict\":false");
+    let root = Scratch::new(&[
+        ("repo/rsvelte.config.json", &config),
+        ("repo/tsconfig.json", &TSCONFIG.replace("src", "app/src")),
+        ("repo/app/rsvelte.config.json", &config),
+        ("repo/app/tsconfig.json", &loose),
+        // Only the strict project reports `p`, and only the other one checks `y`.
+        (
+            "repo/app/src/a.ts",
+            "import type { T } from './t';\n\
+             type Loose<A> = null extends string ? A : unknown;\n\
+             export const y: Loose<T> = 's';\nexport function f(p) { return p; }\n",
+        ),
+        ("repo/app/src/t.ts", ""),
+    ]);
+    let (repo, link) = (root.join("repo"), root.join("link"));
+    std::os::unix::fs::symlink(repo.join("app"), &link).expect("link");
+    let mut client = Client::start_in(&[&repo, &link], &["--no-typescript"]);
+    let edited = repo.join("app/src/t.ts");
+    let [strict, loose] = [&repo.join("app"), &link].map(|app| uri(&app.join("src/a.ts")));
+    client.open(&edited, "export type T = number;\n");
+    published(&mut client, &loose, has_type_errors);
+    published(&mut client, &strict, has_type_errors);
+    for (version, text, is_wrong) in [(2, "string", false), (3, "number", true)] {
+        change(
+            &mut client,
+            &edited,
+            version,
+            &format!("export type T = {text};\n"),
+        );
+        published(&mut client, &loose, |d| has_type_errors(d) == is_wrong);
+        published(&mut client, &strict, has_type_errors);
+    }
     assert_eq!(client.exit(), Some(0));
 }

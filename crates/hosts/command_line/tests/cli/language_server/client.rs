@@ -36,26 +36,31 @@ impl Client {
 
     /// [`Self::start`], with `arguments` after `lsp --stdio`.
     pub(crate) fn start_with(root: &Path, pull: bool, arguments: &[&str]) -> (Self, Value) {
-        Self::launch(root, pull, arguments, None, &Value::Null, json!({}))
+        Self::launch(&[root], pull, arguments, None, &Value::Null, json!({}))
+    }
+
+    /// [`Self::start_with`], for an editor that has the workspace `folders` open.
+    pub(crate) fn start_in(folders: &[&Path], arguments: &[&str]) -> Self {
+        Self::launch(folders, false, arguments, None, &Value::Null, json!({})).0
     }
 
     /// [`Self::start`] for an editor that tells the server its `settings` by their section.
     pub(crate) fn configured(root: &Path, settings: Value) -> (Self, Value) {
-        Self::launch(root, false, &[], Some(settings), &Value::Null, json!({}))
+        Self::launch(&[root], false, &[], Some(settings), &Value::Null, json!({}))
     }
 
     /// [`Self::configured`], with the initialization `options` the editor gives the server.
     pub(crate) fn configured_with(root: &Path, settings: Value, options: &Value) -> (Self, Value) {
-        Self::launch(root, false, &[], Some(settings), options, json!({}))
+        Self::launch(&[root], false, &[], Some(settings), options, json!({}))
     }
 
     /// [`Self::start`] for an editor with `capabilities` beside the usual ones.
     pub(crate) fn capable(root: &Path, capabilities: Value) -> Self {
-        Self::launch(root, false, &[], None, &Value::Null, capabilities).0
+        Self::launch(&[root], false, &[], None, &Value::Null, capabilities).0
     }
 
     fn launch(
-        root: &Path,
+        folders: &[&Path],
         pull: bool,
         arguments: &[&str],
         settings: Option<Value>,
@@ -66,7 +71,7 @@ impl Client {
         let mut child = Command::new(env!("CARGO_BIN_EXE_rsvelte"))
             .args(["lsp", "--stdio"])
             .args(arguments)
-            .current_dir(root)
+            .current_dir(folders[0])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
@@ -115,14 +120,16 @@ impl Client {
             capabilities["workspace"]["configuration"] = json!(true);
             capabilities["workspace"]["inlayHint"] = json!({ "refreshSupport": true });
         }
-        let uri = uri(root);
+        let named: Vec<Value> = (folders.iter())
+            .map(|folder| json!({ "uri": uri(folder), "name": "root" }))
+            .collect();
         let initialized = client.request(
             "initialize",
             &json!({
                 "processId": null,
-                "rootUri": uri,
+                "rootUri": uri(folders[0]),
                 "capabilities": capabilities,
-                "workspaceFolders": [{ "uri": uri, "name": "root" }],
+                "workspaceFolders": named,
                 "initializationOptions": options,
             }),
         );
