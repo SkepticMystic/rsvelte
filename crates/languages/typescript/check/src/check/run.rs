@@ -5,7 +5,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use base::{BaseProject, base_project};
+use base::{BaseProject, base_project, listed_project};
 use overlay::{overlay_roots, tsconfig_json};
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
@@ -40,6 +40,8 @@ pub(crate) struct CheckRequest<'a> {
     pub imports: Vec<Vec<CheckedImport>>,
     /// Whether the text the checker reads of each document is what the disk holds in its file.
     pub on_disk: Vec<bool>,
+    /// Whether every document's text came from the disk, not from an editor's unsaved text.
+    pub saved: bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -90,7 +92,12 @@ impl Tsc {
             return Err("content-mapped inputs require a mapper executable".into());
         }
         // Only what the mapper process reads is on the disk: its package and the projections.
-        in_temporary_directory("rsvelte-tsc", |dir| self.check_with(dir, req))
+        in_temporary_directory("rsvelte-tsc", |dir| {
+            let listed = (self.listed.lock())
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take();
+            self.check_with(dir, req, listed)
+        })
     }
 
     /// The tsconfig, and where a document with a relative path is: beside the tsconfig, else in
@@ -111,7 +118,13 @@ impl Tsc {
         }
     }
 
-    fn check_with(&self, support: &Path, req: &CheckRequest<'_>) -> Result<Report, String> {
+    /// The check, which reads of the project what `listed` knows.
+    fn check_with(
+        &self,
+        support: &Path,
+        req: &CheckRequest<'_>,
+        listed: Option<Listed>,
+    ) -> Result<Report, String> {
         let (base, root) = self.root()?;
         let paths: Vec<PathBuf> = (0..req.files.len())
             .map(|i| req.checked_path(&root, i))
@@ -123,7 +136,7 @@ impl Tsc {
         let javascript = untyped::javascript_documents(req, &root, &paths);
         let (mut session, left, mut own) = self
             .own_project(
-                req,
+                (req, listed),
                 (base.as_deref(), &root),
                 (&overlay, &store),
                 (&javascript, &paths),
@@ -177,8 +190,14 @@ impl Tsc {
         });
         let mut projects =
             open_copies(&mut session, &config, threads, left, &mut layer).map_err(failed)?;
-        if !reading.faces.is_empty() {
-            keep_loaded(&mut session, &projects, &mut files).map_err(failed)?;
+        if own.selected.listed || !reading.faces.is_empty() {
+            let program = keep_loaded(&mut session, &projects, &mut files).map_err(failed)?;
+            if own.selected.listed
+                && !as_listed(req.env, &program, &paths, (&roots, &own.selected.reached))
+            {
+                drop(session);
+                return self.check_with(support, req, None);
+            }
         }
         let mut checked = check_shares(&mut session, &projects, &files, resolve).map_err(failed)?;
         if resolve.is_some() {
@@ -219,35 +238,49 @@ impl Tsc {
     /// the overlay keeps.
     fn own_project(
         &self,
-        req: &CheckRequest<'_>,
+        (req, listed): (&CheckRequest<'_>, Option<Listed>),
         (base, root): (Option<&Path>, &Path),
         overlay: (&Path, &Path),
         (javascript, paths): (&HashSet<PathBuf>, &[PathBuf]),
         layer: &mut Layer,
     ) -> Result<(Session, Option<Project>, BaseProject), String> {
-        let listed = (self.listed.lock())
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        let Some(listed) = listed else {
-            let mut session = self.checker.session(root)?;
-            let own = base_project(&mut session, base, req, overlay, javascript, paths, layer)?;
-            return Ok((session, None, own));
+        let (mut session, known) = match listed {
+            Some(Listed { session, known }) => (session, known),
+            None => (self.checker.session(root)?, None),
         };
-        let Listed {
-            mut session,
-            base: known,
-            check,
-        } = listed;
         // Where no document is mapped, the listing's project is the tsconfig's own.
         let unmapped = req.mapped_files.iter().all(Option::is_none) && req.stand_ins.is_empty();
-        if let Some(own) = known.filter(|_| unmapped && base.is_some()) {
-            return Ok((session, check, own));
-        }
-        // `base_project` opens its projects in a snapshot of their own.
-        if let Some(check) = check {
-            session.release(check.snapshot)?;
-        }
-        let own = base_project(&mut session, base, req, overlay, javascript, paths, layer)?;
+        let known = match (known, base) {
+            (Some(Known::Base(own, check)), Some(_)) if unmapped => {
+                return Ok((session, Some(check), own));
+            }
+            // An import that the listing did not read may reach a component of a package.
+            (Some(Known::Selection(project, started)), Some(base))
+                if req.unchanged_since(started, root, base) =>
+            {
+                let snapshot = project.snapshot;
+                let own = listed_project(
+                    &mut session,
+                    base,
+                    req,
+                    overlay.0,
+                    javascript,
+                    project,
+                    layer,
+                )?;
+                session.release(snapshot)?;
+                own
+            }
+            (Some(Known::Base(_, project) | Known::Selection(project, _)), _) => {
+                session.release(project.snapshot)?;
+                None
+            }
+            (None, _) => None,
+        };
+        let own = match known {
+            Some(own) => own,
+            None => base_project(&mut session, base, req, overlay, javascript, paths, layer)?,
+        };
         Ok((session, None, own))
     }
 
@@ -471,17 +504,34 @@ fn unloaded(paths: &[PathBuf], loaded: &[&Path], external: &HashSet<PathBuf>) ->
         .collect()
 }
 
-/// Cuts `files` to those the program of `projects`, which are copies of one, loads: an untyped
-/// projection imports nothing, so what only such a document imports is not loaded.
+/// The files of the program of `projects`, which are copies of one. It cuts `files` to those: an
+/// untyped projection imports nothing, so what only such a document imports is not loaded.
 fn keep_loaded(
     session: &mut Session,
     projects: &[Project],
     files: &mut Vec<&Path>,
-) -> Result<(), String> {
+) -> Result<HashSet<PathBuf>, String> {
     let project = projects.first().ok_or("the checker opened no project")?;
     let program: HashSet<PathBuf> = session.source_file_names(project)?.into_iter().collect();
     files.retain(|file| program.contains(*file));
-    Ok(())
+    Ok(program)
+}
+
+/// Whether the check's `program` holds every document, and no component beyond the `roots` and what
+/// the listing `reached`. A file that changed since, or that the check projects otherwise than an
+/// editor, can drop an import of a document, which then has to be a root, or add one of a
+/// component, which may be untyped.
+fn as_listed(
+    env: &TypeScriptEnv,
+    program: &HashSet<PathBuf>,
+    paths: &[PathBuf],
+    (roots, reached): (&[PathBuf], &HashSet<PathBuf>),
+) -> bool {
+    let roots: HashSet<&PathBuf> = roots.iter().collect();
+    paths.iter().all(|path| program.contains(path))
+        && (program.iter())
+            .filter(|file| !reached.contains(*file) && !roots.contains(file))
+            .all(|file| env.reader(file).is_none())
 }
 
 /// `File '{0}' not found.`
@@ -511,5 +561,9 @@ mod selection;
 mod shares;
 mod untyped;
 pub(crate) use mapped::ContentMappedInput;
+use project::Known;
 pub(crate) use project::Listed;
 pub(crate) use untyped::{CheckedImport, checked_imports};
+
+#[cfg(test)]
+mod tests;

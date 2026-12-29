@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 use rsvelte_kernel::output::emitter::{Atom, Mapping};
 use rsvelte_kernel::output::structured_data::StructuredDataWriter;
@@ -59,6 +60,15 @@ impl CheckRequest<'_> {
         self.on_disk[index] && self.checked_path(root, index) == path
     }
 
+    /// Whether the tsconfig `base`, in `root`, and the documents and stand-ins have the texts the
+    /// disk held at `time`.
+    pub(super) fn unchanged_since(&self, time: SystemTime, root: &Path, base: &Path) -> bool {
+        let stand_ins = self.stand_ins.iter().map(|(path, _)| path);
+        let mut paths = self.documents.iter().chain(stand_ins);
+        let unchanged = |file: &Path| changed(file).is_ok_and(|changed| changed < time);
+        self.saved && unchanged(base) && paths.all(|path| unchanged(&root.join(path)))
+    }
+
     /// Document `index`'s content-mapped input, if it has one.
     pub(super) fn mapped(&self, index: usize) -> Option<&ContentMappedInput> {
         self.mapped_files.get(index).and_then(Option::as_ref)
@@ -115,6 +125,23 @@ impl CheckRequest<'_> {
         write_declared(output, &self.env.declared);
         output.end_object().end_object().end_array();
     }
+}
+
+/// When the file at `path` got its text. A file moved there keeps the time it was modified.
+#[cfg(unix)]
+fn changed(path: &Path) -> std::io::Result<SystemTime> {
+    use std::io::Error;
+    use std::os::unix::fs::MetadataExt;
+
+    let file = std::fs::metadata(path)?;
+    let seconds = file.ctime().try_into().map_err(Error::other)?;
+    let nanoseconds = file.ctime_nsec().try_into().map_err(Error::other)?;
+    Ok(SystemTime::UNIX_EPOCH + std::time::Duration::new(seconds, nanoseconds))
+}
+
+#[cfg(not(unix))]
+fn changed(path: &Path) -> std::io::Result<SystemTime> {
+    std::fs::metadata(path)?.modified()
 }
 
 /// Limits a tsconfig to the root files `files`, in place of those it inherits.

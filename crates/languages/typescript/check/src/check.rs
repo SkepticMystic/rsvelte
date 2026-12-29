@@ -517,6 +517,7 @@ fn check_projected(
                 d.on_disk && read
             })
             .collect(),
+        saved: docs.iter().all(|d| d.on_disk),
     };
     let report = match tsc.check(&req) {
         Ok(report) => report,

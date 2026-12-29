@@ -21,6 +21,8 @@ const CONFIG: &str = ".rsvelte.selection.json";
 pub(super) struct Selected {
     pub(super) reached: HashSet<PathBuf>,
     pub(super) external: HashSet<PathBuf>,
+    /// Whether the project is the listing's, with the texts the listing read.
+    pub(super) listed: bool,
 }
 
 /// The tsconfig of a project that extends the project's `base`, in its directory `root`, with the
@@ -71,5 +73,9 @@ pub(super) fn selected(
             external.insert(path.clone());
         }
     }
-    Ok(Selected { reached, external })
+    Ok(Selected {
+        reached,
+        external,
+        listed: false,
+    })
 }
