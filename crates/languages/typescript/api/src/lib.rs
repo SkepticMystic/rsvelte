@@ -472,6 +472,33 @@ impl Session {
     }
 
     fn request(&mut self, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+        let at = trace_now();
+        let result = self.request_inner(method, payload);
+        if let Some(dir) = std::env::var_os("RSV_DUMP") {
+            static N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let base = Path::new(&dir).join(format!("{n:03}-{}-{method}", self.child.id()));
+            drop(std::fs::write(base.with_extension("req.json"), payload));
+            if let Ok(result) = &result {
+                drop(std::fs::write(base.with_extension("res.json"), result));
+            }
+        }
+        if std::env::var_os("RSV_TRACE").is_some() {
+            let end = trace_now();
+            let answered = result.as_ref().map_or(0, Vec::len);
+            eprintln!(
+                "TRACE {at:.1} {end:.1} tsc:{} {method} sent={} got={answered}",
+                self.child.id(),
+                payload.len()
+            );
+            if payload.len() < 300 {
+                eprintln!("      {}", String::from_utf8_lossy(payload));
+            }
+        }
+        result
+    }
+
+    fn request_inner(&mut self, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
         let io = |e: std::io::Error| format!("{}: `{method}`: {e}", self.program);
         transport::write(
             &mut self.input,
@@ -511,6 +538,22 @@ impl Session {
                 }
             }
         }
+    }
+}
+
+/// Milliseconds of the wall clock.
+#[must_use]
+pub fn trace_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0.0, |d| (d.as_secs_f64() % 100_000.0) * 1000.0)
+}
+
+/// Prints a mark.
+pub fn trace(what: &str) {
+    if std::env::var_os("RSV_TRACE").is_some() {
+        let now = trace_now();
+        eprintln!("TRACE {now:.1} {now:.1} rsvelte {what}");
     }
 }
 

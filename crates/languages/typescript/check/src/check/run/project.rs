@@ -59,6 +59,7 @@ fn root_files(
     // The checker names the project by its real path, such as `/private/var` for `/var`.
     let dir = &rsvelte_kernel::source::paths::canonicalize(dir).map_err(|e| io(dir, e))?;
     let root = config.parent().ok_or("a tsconfig has a directory")?;
+    rsvelte_typescript_api::trace("root_files");
     let mut layer = Layer::default();
     for (i, language) in languages.iter().enumerate() {
         let name = mapper_package(i);
@@ -147,6 +148,7 @@ fn root_files(
     *tsc.listed
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(listed);
+    rsvelte_typescript_api::trace(&format!("listed {} files", files.len()));
     Ok(Project { files, problems })
 }
 

@@ -97,8 +97,17 @@ fn serve_on(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let mut projects: HashMap<String, Option<Box<RawValue>>> = HashMap::new();
     let mut initialized = false;
+    let trace = std::env::var_os("RSV_MAPTRACE").is_some();
+    let now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0.0, |d| (d.as_secs_f64() % 100_000.0) * 1000.0);
+    let started = now();
+    let mut count = 0usize;
+    let mut busy = 0.0f64;
+    let mut first = 0.0f64;
+    let mut last = 0.0f64;
     while let Some(message) = read_message(&mut input)? {
+        let begin = now();
         let request: Request = serde_json::from_slice(&message)?;
+        if trace && request.method != "transform" { trace_line(&format!("TRACE {begin:.1} {begin:.1} mapper:{} {} {}", std::process::id(), request.method, request.parameters.get().chars().take(300).collect::<String>())); }
         if request.jsonrpc != "2.0" {
             return Err("expected JSON-RPC 2.0".into());
         }
@@ -131,6 +140,10 @@ fn serve_on(
                     .end_object();
             }
             send(&mut output, response)?;
+            count += 1;
+            last = now();
+            if first == 0.0 { first = begin; }
+            busy += last - begin;
             continue;
         }
         let mut response = response_to(&request.id);
@@ -171,7 +184,16 @@ fn serve_on(
         }
         send(&mut output, response)?;
     }
+    if trace { trace_line(&format!("TRACE {first:.1} {last:.1} mapper:{} started {started:.1} transforms {count} busy {busy:.1}ms", std::process::id())); }
     Ok(())
+}
+
+fn trace_line(line: &str) {
+    if let Some(path) = std::env::var_os("RSV_MAPTRACE")
+        && let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path)
+    {
+        drop(writeln!(file, "{line}"));
+    }
 }
 
 fn response_to(id: &RequestId) -> StructuredDataWriter {

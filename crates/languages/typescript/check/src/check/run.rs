@@ -113,12 +113,15 @@ impl Tsc {
     }
 
     fn check_with(&self, support: &Path, req: &CheckRequest<'_>) -> Result<Report, String> {
+        use rsvelte_typescript_api::trace;
+        trace("check_with");
         let (base, root) = self.root()?;
         let paths: Vec<PathBuf> = (0..req.files.len())
             .map(|i| req.checked_path(&root, i))
             .collect();
         let overlay = root.join(OVERLAY);
         let (mut layer, store, declarations) = layer(req, support, &root, &overlay, &paths)?;
+        trace("layer done");
         let failed = |e: String| format!("{e}; rsvelte needs {CONTRACT}");
         let _p = measurement::phase("ts.tsc");
         let javascript = untyped::javascript_documents(req, &root, &paths);
@@ -131,6 +134,7 @@ impl Tsc {
                 &mut layer,
             )
             .map_err(failed)?;
+        trace(&format!("own_project done, untyped {:?} external {} modules {:?}", own.untyped, own.selected.external.len(), own.modules.as_ref().map(Vec::len)));
         let mut documents = UntypedDocuments {
             kind: own.untyped,
             javascript,
@@ -176,6 +180,7 @@ impl Tsc {
         } else {
             left.reused(req, (&root, &paths), &layer, &config)
         };
+        trace(&format!("opened {} resolve {} faces {} adds_roots {adds_roots} left.open {:?}", opened.is_some(), resolve.is_some(), reading.faces.len(), left.open));
         let helpers = self.helpers(paths.len(), &root, left.open);
         let shares = (config.as_path(), opened);
         let (mut checked, idle) =
@@ -194,10 +199,12 @@ impl Tsc {
             }
             reading = known;
         }
+        trace("checked");
         // The session ends when it drops, which frees the snapshot with the process.
         let unloaded = unloaded(&paths, &files, &documents.external);
         let untyped = (reading.untyped.as_slice(), own.reports_untyped);
         let diagnostics = self.findings(req, checked, &index, &unloaded, untyped)?;
+        trace("findings");
         Ok(Report {
             diagnostics,
             unloaded,
@@ -414,7 +421,9 @@ fn in_temporary_directory<T>(
         .map_err(io)
         .and_then(|real| work(&real));
     // Best effort: a leftover temporary directory does not affect the result.
-    drop(std::fs::remove_dir_all(&dir));
+    if std::env::var_os("RSV_DUMP").is_none() {
+        drop(std::fs::remove_dir_all(&dir));
+    }
     result
 }
 
