@@ -18,14 +18,45 @@ const OBJECT = 6;
 const KIND = 7;
 
 /**
- * Makes an object of a list of keys from the values `next` reads, one per key in order.
- * @typedef {(next: () => unknown) => Record<string, unknown>} Make
+ * Makes an object of a list of keys from the next values of the tree, one per key in order.
+ * @typedef {() => Record<string, unknown>} Make
  */
+
+// The tree being read. It is held here so that each `Make` can be bound to one `next` for good,
+// which an engine then compiles into it; nothing reads two trees at once.
+const NO_TOKENS = new Uint32Array(0);
+/** @type {Uint32Array} */
+let tokens = NO_TOKENS;
+let at = 0;
+/** @type {unknown[]} */
+let values = [];
+/** @type {string[]} */
+let types = [];
 
 /** The epoch of the object indexes `makes` holds, which the addon keeps across trees. */
 let epoch = 0;
 /** @type {Make[]} */
 const makes = [];
+
+/** @returns {unknown} */
+function next() {
+	const token = /** @type {number} */ (tokens[at++]);
+	const tag = token & 7;
+	// The most common first: positions, then nodes.
+	if (tag === INTEGER) return token >>> 3;
+	if (tag === OBJECT) return /** @type {Make} */ (makes[token >>> 3])();
+	if (tag === LITERAL) return values[token >>> 3];
+	if (tag === KIND) return types[token >>> 3];
+	if (tag === ARRAY) {
+		const number = token >>> 3;
+		// oxlint-disable-next-line unicorn/no-new-array -- an array of its length fills fastest
+		const array = new Array(number);
+		for (let index = 0; index < number; index++) array[index] = next();
+		return array;
+	}
+	// The rest is null, true or false.
+	return tag === NULL ? null : tag === TRUE;
+}
 
 /**
  * What to tell the addon this module holds: the epoch and how many object indexes of it.
@@ -58,9 +89,9 @@ function maker(keys) {
 	if (functionsAllowed) {
 		const fields = keys.map((key) => `${JSON.stringify(key)}:next()`).join(',');
 		// oxlint-disable-next-line no-new-func -- the keys come from the compiler, not the page
-		make = /** @type {Make} */ (new Function('next', `return {${fields}}`));
+		make = /** @type {Make} */ (new Function('next', `return () => ({${fields}})`)(next));
 	} else {
-		make = (next) => {
+		make = () => {
 			/** @type {Record<string, unknown>} */
 			const object = {};
 			for (const key of keys) object[key] = next();
@@ -69,7 +100,7 @@ function maker(keys) {
 	}
 	if (keys.includes('bigint') || keys.includes('regex')) {
 		const literal = make;
-		make = (next) => revive(literal(next));
+		make = () => revive(literal());
 	}
 	return make;
 }
@@ -97,35 +128,20 @@ function revive(node) {
  * @returns {unknown}
  */
 export function syntaxTree(transfer) {
-	const { tokens, literals, kinds } = transfer;
 	epoch = transfer.epoch;
 	makes.length = transfer.first;
 	for (const keys of /** @type {string[][]} */ (JSON.parse(transfer.keys))) {
 		makes.push(maker(keys));
 	}
-	/** @type {unknown[]} */
-	const values = JSON.parse(literals);
-	/** @type {string[]} */
-	const types = JSON.parse(kinds);
-	let at = 0;
-	/** @returns {unknown} */
-	const next = () => {
-		const token = /** @type {number} */ (tokens[at++]);
-		const tag = token & 7;
-		// The most common first: positions, then nodes.
-		if (tag === INTEGER) return token >>> 3;
-		if (tag === OBJECT) return /** @type {Make} */ (makes[token >>> 3])(next);
-		if (tag === LITERAL) return values[token >>> 3];
-		if (tag === KIND) return types[token >>> 3];
-		if (tag === ARRAY) {
-			const number = token >>> 3;
-			// oxlint-disable-next-line unicorn/no-new-array -- an array of its length fills fastest
-			const array = new Array(number);
-			for (let index = 0; index < number; index++) array[index] = next();
-			return array;
-		}
-		// The rest is null, true or false.
-		return tag === NULL ? null : tag === TRUE;
-	};
-	return next();
+	try {
+		values = JSON.parse(transfer.literals);
+		types = JSON.parse(transfer.kinds);
+		tokens = transfer.tokens;
+		at = 0;
+		return next();
+	} finally {
+		// Also after a throw, as a tree too deep for the stack causes: nothing else frees them.
+		tokens = NO_TOKENS;
+		values = [];
+	}
 }

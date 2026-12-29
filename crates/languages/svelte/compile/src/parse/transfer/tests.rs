@@ -95,6 +95,36 @@ fn what_is_taken_back_leaves_no_trace() {
 }
 
 #[test]
+fn a_literal_repeats_the_one_of_its_text_unless_that_was_taken_back() {
+    let mut out = Builder::new(0);
+    out.array();
+    let mark = out.mark();
+    out.literal("\"a\"");
+    out.truncate(mark);
+    for text in ["\"b\"", "\"a\"", "\"a\""] {
+        out.literal(text);
+    }
+    out.end();
+    let transfer = out.finish();
+    assert_eq!(transfer.json(), r#"["b","a","a"]"#);
+    assert_eq!(transfer.into_tables(0, 0).literals, r#"["b","a"]"#);
+}
+
+#[test]
+fn literals_that_share_a_slot_keep_their_texts() {
+    let texts: Vec<String> = (0..4 * super::RECENT)
+        .map(|number| format!("{}.5", number % 700))
+        .collect();
+    let mut out = Builder::new(0);
+    out.array();
+    for text in &texts {
+        out.literal(text);
+    }
+    out.end();
+    assert_eq!(out.finish().json(), format!("[{}]", texts.join(",")));
+}
+
+#[test]
 fn of_an_object_only_one_field_is_kept() {
     let mut out = Builder::new(0);
     out.array();
