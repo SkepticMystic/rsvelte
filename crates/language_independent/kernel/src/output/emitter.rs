@@ -1,8 +1,9 @@
 //! Generated text that remembers where it came from.
 //!
-//! An output buffer that records where each piece came from, source map v3 encoding, and reverse
-//! lookup (generated → original, for mapping diagnostics of a generated file back).
+//! An output buffer that records where each piece came from, its source map, and reverse lookup
+//! (generated → original, for mapping diagnostics of a generated file back).
 
+use crate::output::source_map::SourceMapWriter;
 use crate::source::positions::{LineCursor, LineIndex, Span};
 
 /// `len > 0`: `len` bytes copied verbatim from `source_text`, so offsets inside map 1:1.
@@ -309,18 +310,7 @@ impl Emitter {
             })
             .sum();
         let points = self.mappings.len() + self.atoms.len();
-        let mut json = String::with_capacity(64 + source_name.len() + 5 * copied + 8 * points);
-        json.push_str("{\"version\":3,\"sources\":[");
-        crate::output::structured_data::write_string(&mut json, source_name);
-        // The mappings are base64 digits, commas and semicolons, which JSON writes unescaped.
-        json.push_str("],\"names\":[],\"mappings\":\"");
-        let (
-            mut prev_gen_line,
-            mut prev_gen_column,
-            mut prev_source_text_line,
-            mut prev_source_text_column,
-        ) = (1u32, 0i64, 0i64, 0i64);
-        let mut first_in_line = true;
+        let mut writer = SourceMapWriter::new(source_name, 5 * copied + 8 * points);
         // The compilers read a file without its byte order mark, so line 1 counts from after it.
         let mark = u32::from(source_text.starts_with('\u{feff}'));
         self.points(|generated, original, line| {
@@ -329,27 +319,8 @@ impl Emitter {
             if s_line == 1 {
                 s_column = s_column.saturating_sub(mark);
             }
-            while prev_gen_line < g_line {
-                json.push(';');
-                prev_gen_line += 1;
-                prev_gen_column = 0;
-                first_in_line = true;
-            }
-            if !first_in_line {
-                json.push(',');
-            }
-            first_in_line = false;
-            vlq(&mut json, i64::from(g_column) - prev_gen_column);
-            vlq(&mut json, 0);
-            vlq(&mut json, (i64::from(s_line) - 1) - prev_source_text_line);
-            vlq(&mut json, i64::from(s_column) - prev_source_text_column);
-            prev_gen_column = i64::from(g_column);
-            prev_source_text_line = i64::from(s_line) - 1;
-            prev_source_text_column = i64::from(s_column);
-            // Each later character of the line moves both columns alike.
-            let units = line_segments(&mut json, line);
-            prev_gen_column += i64::from(units);
-            prev_source_text_column += i64::from(units);
+            writer.segment((g_line - 1, g_column), (s_line - 1, s_column));
+            let units = writer.steps(line);
             // A copied line is the same text on both sides, so both cursors step over it alike.
             if let Some(last) = line.chars().next_back() {
                 let units =
@@ -358,55 +329,7 @@ impl Emitter {
                 source_cursor.step_over(line.len() as u32, units);
             }
         });
-        json.push_str("\"}");
-        json
-    }
-}
-
-/// Writes a segment for each character of `line` after its first, one step of the UTF-16 units
-/// of the character before, and returns the units: `,CAAC` for one unit and `,EAAE` for two.
-fn line_segments(json: &mut String, line: &str) -> u32 {
-    const ASCII: &str =
-        ",CAAC,CAAC,CAAC,CAAC,CAAC,CAAC,CAAC,CAAC,CAAC,CAAC,CAAC,CAAC,CAAC,CAAC,CAAC,CAAC";
-    // A line is part of the output, whose offsets are u32.
-    let steps = (line.len() as u32).saturating_sub(1);
-    if line.is_ascii() {
-        json.reserve(steps as usize * 5);
-        let mut left = steps as usize;
-        while left > 0 {
-            let n = left.min(ASCII.len() / 5);
-            json.push_str(&ASCII[..n * 5]);
-            left -= n;
-        }
-        return steps;
-    }
-    let mut units = 0;
-    let mut chars = line.chars().peekable();
-    while let (Some(c), Some(_)) = (chars.next(), chars.peek()) {
-        if u32::from(c) > 0xFFFF {
-            json.push_str(",EAAE");
-            units += 2;
-        } else {
-            json.push_str(",CAAC");
-            units += 1;
-        }
-    }
-    units
-}
-
-fn vlq(out: &mut String, value: i64) {
-    const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut v = (value.unsigned_abs() << 1) | u64::from(value < 0);
-    loop {
-        let mut digit = (v & 31) as u8;
-        v >>= 5;
-        if v > 0 {
-            digit |= 32;
-        }
-        out.push(B64[digit as usize] as char);
-        if v == 0 {
-            break;
-        }
+        writer.finish()
     }
 }
 

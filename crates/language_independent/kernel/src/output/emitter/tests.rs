@@ -3,16 +3,6 @@ use std::fmt::Write as _;
 use super::*;
 
 #[test]
-fn vlq_matches_the_spec_examples() {
-    let mut s = String::new();
-    for v in [0, 1, -1, 16, 1000] {
-        vlq(&mut s, v);
-        s.push(' ');
-    }
-    assert_eq!(s, "A C D gB w+B ");
-}
-
-#[test]
 fn lookup_maps_inside_copied_chunks() {
     let source_text = "let answer = 42;";
     let mut e = Emitter::default();
