@@ -23,6 +23,8 @@ pub(super) struct Checked {
     pub(super) found: [Found; 3],
     /// The modules each document's imports read, by document, when asked to resolve them.
     pub(super) modules: Modules,
+    /// The project the session checked, which it still holds.
+    pub(super) project: Project,
 }
 
 /// The documents whose imports the processes resolve.
@@ -139,6 +141,7 @@ pub(super) fn check_shares(
         let checked = Checked {
             found: [program, syntactic, semantic],
             modules,
+            project,
         };
         Ok((checked, done))
     })
@@ -245,12 +248,7 @@ impl<'a> Shares<'a> {
         modules: &mut Modules,
     ) -> Result<(), String> {
         let files = &self.files[share];
-        found.extend(session.diagnostics(project, DiagnosticKind::Semantic, Some(files))?);
-        // As `tsc` and the language service, which add them to the semantic findings.
-        if project.emit_declarations {
-            let kind = DiagnosticKind::Declaration;
-            found.extend(session.diagnostics(project, kind, Some(files))?);
-        }
+        found.extend(findings(session, project, files)?);
         if let Some(Resolving {
             req,
             paths,
@@ -268,6 +266,24 @@ impl<'a> Shares<'a> {
         }
         Ok(())
     }
+}
+
+/// The semantic and declaration findings of `files`.
+pub(super) fn findings(
+    session: &mut Session,
+    project: &Project,
+    files: &[&Path],
+) -> Result<Found, String> {
+    let mut found = Vec::new();
+    for files in files.chunks(session.most_files()) {
+        found.extend(session.diagnostics(project, DiagnosticKind::Semantic, Some(files))?);
+        // As `tsc` and the language service, which add them to the semantic findings.
+        if project.emit_declarations {
+            let kind = DiagnosticKind::Declaration;
+            found.extend(session.diagnostics(project, kind, Some(files))?);
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(test)]

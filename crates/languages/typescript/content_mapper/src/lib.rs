@@ -240,7 +240,7 @@ mod mappings;
 pub use mappings::{write_mappings, write_mappings_after};
 
 mod precomputed;
-pub use precomputed::{serve_precomputed, serve_precomputed_or};
+pub use precomputed::{changed_beside, serve_precomputed, serve_precomputed_or};
 
 #[cfg(test)]
 mod tests;

@@ -28,6 +28,7 @@ mod language_server_symbols;
 mod language_server_syntax;
 mod language_server_typecheck;
 mod language_server_typecheck_again;
+mod language_server_typecheck_open;
 mod language_server_typescript;
 mod language_server_typescript_files;
 mod language_server_typescript_types;

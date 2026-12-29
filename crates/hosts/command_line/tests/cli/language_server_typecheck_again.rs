@@ -12,25 +12,25 @@ use crate::language_server::{Client, uri};
 use crate::language_server_typecheck::change;
 use crate::typecheck::typecheck_config;
 
-const TSCONFIG: &str = r#"{"compilerOptions":{"module":"esnext",
+pub(crate) const TSCONFIG: &str = r#"{"compilerOptions":{"module":"esnext",
 "moduleResolution":"bundler","strict":true,"skipLibCheck":true,"noEmit":true,"allowJs":true,
 "types":[]},"include":["src"]}"#;
 
-const APP: &str = "<script lang=\"ts\">\n\timport Part from './Part.svelte';\n\
+pub(crate) const APP: &str = "<script lang=\"ts\">\n\timport Part from './Part.svelte';\n\
                    </script>\n<Part a={1} />\n";
-const PART: &str = "<script lang=\"ts\">\n\timport { two } from './two';\n\
+pub(crate) const PART: &str = "<script lang=\"ts\">\n\timport { two } from './two';\n\
                     \tlet { a }: { a: number } = $props();\n\tconst n: number = two;\n</script>\n\
                     {a}{n}\n";
 
 /// The configuration of the test checker, with its options as `edit` leaves them.
-fn configuration(edit: impl FnOnce(&mut Value)) -> String {
+pub(crate) fn configuration(edit: impl FnOnce(&mut Value)) -> String {
     let config = typecheck_config(&rsvelte_test_harness::shipped_content_mapper());
     let mut config: Value = serde_json::from_str(&config).expect("JSON");
     edit(&mut config["plugins"]["typescript.check"]);
     config.to_string()
 }
 
-fn project(config: &str) -> Scratch {
+pub(crate) fn project(config: &str) -> Scratch {
     Scratch::new(&[
         ("rsvelte.config.json", config),
         ("tsconfig.json", TSCONFIG),
@@ -52,16 +52,16 @@ fn project(config: &str) -> Scratch {
 
 /// A component that is never open, whose error names the number `MARK` exports. Its URI is the
 /// last, so that what a check says of every other file is published before that error.
-const LAST: (&str, &str) = (
+pub(crate) const LAST: (&str, &str) = (
     "src/zz.svelte",
     "<script lang=\"ts\">\n\timport { mark } from './mark.svelte';\n\
      \tconst m: 0 = mark;\n</script>\n{m}\n",
 );
-const MARK: &str = "src/mark.svelte";
+pub(crate) const MARK: &str = "src/mark.svelte";
 
 /// A server, the documents it has open, and the type errors it shows.
-struct Editor {
-    client: Client,
+pub(crate) struct Editor {
+    pub(crate) client: Client,
     root: PathBuf,
     open: BTreeMap<PathBuf, String>,
     version: u64,
@@ -70,9 +70,15 @@ struct Editor {
 }
 
 impl Editor {
-    fn start(root: &Path) -> Self {
+    pub(crate) fn start(root: &Path) -> Self {
+        Self::start_in(&[root])
+    }
+
+    /// An editor of several workspace `folders`, whose first holds the mark of a check.
+    pub(crate) fn start_in(folders: &[&Path]) -> Self {
+        let root = folders[0];
         Self {
-            client: Client::start_with(root, false, &["--no-typescript"]).0,
+            client: Client::start_in(folders, &["--no-typescript"]),
             root: root.to_owned(),
             open: BTreeMap::new(),
             version: 1,
@@ -82,7 +88,7 @@ impl Editor {
     }
 
     /// Opens the document at `path` with `text`, or changes the one that is open.
-    fn write(&mut self, path: &Path, text: &str) {
+    pub(crate) fn write(&mut self, path: &Path, text: &str) {
         if self.open.insert(path.to_owned(), text.to_owned()).is_none() {
             return self.client.open(path, text);
         }
@@ -102,14 +108,16 @@ impl Editor {
         self.client.notify("textDocument/didClose", &document);
     }
 
+    pub(crate) fn write_mark(&mut self, value: &str) {
+        let text = format!("<script module lang=\"ts\">export const mark = {value};</script>\n");
+        self.write(&self.root.join(MARK), &text);
+    }
+
     /// The type errors of each file that has any, once a check has read every text.
-    fn errors(&mut self) -> BTreeMap<String, Vec<String>> {
+    pub(crate) fn errors(&mut self) -> BTreeMap<String, Vec<String>> {
         self.checks += 1;
         let last = self.root.join(LAST.0);
-        let marked = self.root.join(MARK);
-        let export = format!("export const mark = {};", self.checks);
-        let text = format!("<script module lang=\"ts\">{export}</script>\n");
-        self.write(&marked, &text);
+        self.write_mark(&self.checks.to_string());
         let mark = format!("Type '{}' is not", self.checks);
         loop {
             let published = self.client.notification("textDocument/publishDiagnostics");
@@ -131,6 +139,22 @@ impl Editor {
             .filter(|(uri, errors)| **uri != last && !errors.is_empty())
             .map(|(uri, errors)| (uri.clone(), errors.clone()))
             .collect()
+    }
+
+    /// The files, by URI, whose type errors the server publishes until it publishes those of
+    /// `last`, each with whether it has any.
+    pub(crate) fn published_until(&mut self, last: &str) -> Vec<(String, bool)> {
+        let mut published = Vec::new();
+        loop {
+            let next = self.client.notification("textDocument/publishDiagnostics");
+            let uri = next["uri"].as_str().expect("a URI").to_owned();
+            let errors = next["diagnostics"].as_array().expect("diagnostics");
+            let has_errors = errors.iter().any(|error| error["source"] == "ts");
+            published.push((uri, has_errors));
+            if published.last() == Some(&(last.to_owned(), true)) {
+                return published;
+            }
+        }
     }
 }
 
@@ -310,7 +334,7 @@ fn a_kept_checker_that_ends_is_replaced_in_the_same_check() {
     editor.write(&app, &APP.replace("{1}", "'1'"));
     let errors = std::thread::scope(|scope| {
         // While the project is checked, most likely.
-        scope.spawn(|| end_after(500));
+        scope.spawn(|| end_after(1000));
         editor.errors()
     });
     assert_eq!(

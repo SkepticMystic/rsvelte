@@ -1,7 +1,7 @@
 //! Asks the installed TypeScript 7.1 through its API.
 
 use rsvelte_test_harness::NodePackages;
-use rsvelte_typescript_api::{DiagnosticKind, Layer, Session};
+use rsvelte_typescript_api::{DiagnosticKind, IsUnwanted, Layer, Session};
 
 #[test]
 fn reports_semantic_diagnostics_with_their_chains_in_utf16() {
@@ -116,4 +116,71 @@ fn a_syntax_error_in_one_file_keeps_the_type_errors_of_another() {
     // The tsc command line reports no semantic diagnostic once any file has a syntax error.
     let semantic = codes(&mut session, DiagnosticKind::Semantic);
     assert!(semantic.contains(&(typed, 2322)), "{semantic:?}");
+}
+
+#[test]
+fn an_update_changes_the_texts_it_gives_and_keeps_the_rest() {
+    let directory = rsvelte_kernel::source::paths::canonicalize(std::env::temp_dir()).unwrap();
+    let root = directory.join(format!("rsvelte-api-update-{}", std::process::id()));
+    let (config, a, b) = (
+        root.join("tsconfig.json"),
+        root.join("a.ts"),
+        root.join("b.ts"),
+    );
+    let layer = Layer {
+        files: [
+            (config.clone(), r#"{"files":["a.ts"]}"#.to_owned()),
+            (
+                a.clone(),
+                "import { b } from './b'; const n: number = b;".to_owned(),
+            ),
+            (b.clone(), "export const b = 1;".to_owned()),
+        ]
+        .into(),
+        links: Vec::new(),
+    };
+    let (program, _) = NodePackages::locate().type_checker();
+    let mut session = Session::start(&program, &[], &directory).unwrap();
+    let mut project = session.open(&[&config], &layer).unwrap().remove(0);
+    for (text, found) in [
+        ("export const b = '1';", vec![2322]),
+        ("export const c = 1;", vec![2305]),
+        ("export const b = 1;", vec![]),
+    ] {
+        let before = project.snapshot;
+        let files = [(b.clone(), text.to_owned())].into();
+        project = session.update(&project, files).unwrap();
+        session.release(before).unwrap();
+        let diagnostics = session
+            .diagnostics(&project, DiagnosticKind::Semantic, Some(&[&a]))
+            .unwrap();
+        let codes: Vec<u32> = diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(codes, found, "{text}");
+        assert!(session.source_file_names(&project).unwrap().contains(&b));
+    }
+}
+
+#[test]
+fn a_session_that_stops_frees_its_snapshots() {
+    let directory = rsvelte_kernel::source::paths::canonicalize(std::env::temp_dir()).unwrap();
+    let root = directory.join(format!("rsvelte-api-stops-{}", std::process::id()));
+    let config = root.join("tsconfig.json");
+    let layer = Layer {
+        files: [
+            (config.clone(), r#"{"files":["a.ts"]}"#.to_owned()),
+            (root.join("a.ts"), "export const a = 1;".to_owned()),
+        ]
+        .into(),
+        links: Vec::new(),
+    };
+    let (program, _) = NodePackages::locate().type_checker();
+    let mut session = Session::start(&program, &[], &directory).unwrap();
+    let project = session.open(&[&config], &layer).unwrap().remove(0);
+    session.stop_when(Some(IsUnwanted(std::sync::Arc::new(|| true))));
+    session.source_file_names(&project).unwrap_err();
+    session.release(project.snapshot).unwrap();
+    session.stop_when(None);
+    assert!(!session.failed());
+    // The checker does not know the snapshot any more.
+    session.source_file_names(&project).unwrap_err();
 }
