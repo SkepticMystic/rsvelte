@@ -97,6 +97,9 @@ impl Project {
     }
 }
 
+const SOURCES: &str = r#"{"compilerOptions":{"module":"esnext","moduleResolution":"bundler",
+    "allowJs":true,"strict":true,"noEmit":true,"skipLibCheck":true,"types":[]},"include":["src"]}"#;
+
 const NODENEXT: &str = r#"{"compilerOptions":{"module":"nodenext","moduleResolution":"nodenext",
 "strict":true,"skipLibCheck":true,"noEmit":true,"types":[]},"include":["src"]}"#;
 
@@ -475,6 +478,31 @@ fn a_javascript_component_reads_its_generics_and_hides_their_findings() {
     );
 }
 
+/// How often a check of `project` opens a snapshot, with its findings; `svelte` as in
+/// [`Project::findings_with`].
+#[cfg(unix)]
+fn snapshots(project: &Project, svelte: bool) -> (usize, Vec<String>) {
+    let log = project.0.join("requests");
+    let found = (project.findings_with(None, Some(&log), svelte).into_iter())
+        .map(|(file, code, _)| format!("{file} TS{code}"))
+        .collect();
+    let requests = String::from_utf8(std::fs::read(&log).expect("the requests")).expect("UTF-8");
+    let count = requests.matches(r#""method":"createSnapshot""#).count();
+    (count, found)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_check_reads_what_the_project_selects_from_the_listing_of_its_files() {
+    let typed = "<script lang=\"ts\">\n\tconst wrong: string = 1;\n</script>\n{wrong}\n";
+    let found = vec!["src/App.svelte TS2322".to_owned()];
+    let typed = [("tsconfig.json", SOURCES), ("src/App.svelte", typed)];
+    assert_eq!(snapshots(&Project::new(&typed), true), (2, found.clone()));
+    // A component that may be JavaScript takes one more, to ask what the options make of it.
+    let plain = Project::new(&[typed[0], typed[1], ("src/Plain.svelte", "<p>p</p>\n")]);
+    assert_eq!(snapshots(&plain, true), (3, found));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_check_that_adds_nothing_to_the_project_checks_in_the_snapshot_that_lists_its_files() {
@@ -487,16 +515,9 @@ fn a_check_that_adds_nothing_to_the_project_checks_in_the_snapshot_that_lists_it
             "import { wrong } from './a.js';\nexport const right: string = wrong;\n",
         ),
     ]);
-    let log = project.0.join("requests");
     // svelte-check adds its shims to a project without components, so only a check without the
     // svelte check adds nothing.
-    let found: Vec<_> = (project.findings_with(None, Some(&log), false).into_iter())
-        .map(|(file, code, _)| format!("{file} TS{code}"))
-        .collect();
+    let (count, found) = snapshots(&project, false);
     assert_eq!(found, ["src/a.ts TS2322", "src/b.ts TS2322"]);
-    let requests = std::fs::read(&log).expect("the checker's requests");
-    let snapshots = (requests.windows(b"createSnapshot".len()))
-        .filter(|window| *window == b"createSnapshot")
-        .count();
-    assert_eq!(snapshots, 1);
+    assert_eq!(count, 1);
 }
