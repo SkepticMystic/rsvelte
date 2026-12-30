@@ -86,9 +86,10 @@ pub(super) fn language_server(arguments: &[String]) -> ExitCode {
                 })),
             ));
         });
+        let checks = Arc::<typecheck::State>::default();
         let typecheck = served("typecheck", router::Answers::Nothing, |input, output| {
             let (service, socket) = tower_lsp_server::LspService::new(|client| {
-                typecheck::TypeCheck::new(client, plugins.clone())
+                typecheck::TypeCheck::new(client, plugins.clone(), Arc::clone(&checks))
             });
             tokio::spawn(tower_lsp_server::Server::new(input, output, socket).serve(service));
         });
@@ -119,6 +120,8 @@ pub(super) fn language_server(arguments: &[String]) -> ExitCode {
             }));
         }
         router::serve(tokio::io::stdin(), tokio::io::stdout(), servers, settings).await;
+        // An editor that ends without a `shutdown` leaves the checks running.
+        checks.end().await;
     });
     // The read of standard input that may still wait would hold a runtime that waits for it.
     runtime.shutdown_background();

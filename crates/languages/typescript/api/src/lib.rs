@@ -16,6 +16,12 @@ pub struct Session {
     input: BufWriter<ChildStdin>,
     output: BufReader<ChildStdout>,
     program: String,
+    /// The snapshots the checker holds.
+    held: Vec<u64>,
+    /// Those it holds only until another one is open.
+    outdated: Vec<u64>,
+    failed: bool,
+    is_unwanted: Option<IsUnwanted>,
 }
 
 /// A program the checker built from one tsconfig, in one snapshot.
@@ -27,6 +33,8 @@ pub struct Session {
 pub struct Project {
     pub snapshot: u64,
     pub id: ProjectId,
+    /// The tsconfig, as the checker names it.
+    pub config: PathBuf,
     /// The root files the tsconfig names, after its `files`, `include` and `exclude`.
     pub root_files: Vec<PathBuf>,
     /// `compilerOptions.paths` after `extends`, each target an absolute path.
@@ -138,6 +146,12 @@ struct ProjectResponse {
     parsed: Option<ParsedCommandLine>,
 }
 
+impl ProjectResponse {
+    fn id(&self) -> Option<ProjectId> {
+        (self.handle.map(ProjectId::Handle)).or_else(|| self.id.clone().map(ProjectId::Id))
+    }
+}
+
 #[derive(Deserialize)]
 struct ParsedCommandLine {
     #[serde(rename = "fileNames", default)]
@@ -247,6 +261,10 @@ impl Session {
             input: BufWriter::new(input),
             output: BufReader::new(output),
             program: name,
+            held: Vec::new(),
+            outdated: Vec::new(),
+            failed: false,
+            is_unwanted: None,
         };
         if let Err(e) = session.request("initialize", b"null") {
             // A checker without the API mode prints its usage or errors instead of a message.
@@ -259,7 +277,7 @@ impl Session {
     }
 
     /// Opens the projects of `configs` in a new snapshot, in the same order, with `layer` over
-    /// the disk.
+    /// the disk, all of which the checker reads again.
     ///
     /// # Errors
     /// The checker fails, or does not open a project for each config.
@@ -271,30 +289,16 @@ impl Session {
         }
         w.end_array();
         if !layer.files.is_empty() || !layer.links.is_empty() {
-            w.key("fileSystem")
-                .begin_object()
-                .key("kind")
-                .write_string("layer")
-                .key("files")
-                .begin_object();
-            for (path, text) in &layer.files {
-                w.key(&paths::typescript(path)).write_string(text);
-            }
-            w.end_object().key("symlinks").begin_object();
-            for (link, target) in &layer.links {
-                w.key(&paths::typescript(link))
-                    .begin_object()
-                    .key("target")
-                    .write_string(&paths::typescript(target))
-                    .key("host")
-                    .write_boolean(true)
-                    .end_object();
-            }
-            w.end_object().end_object();
+            w.key("fileSystem");
+            write_layer(&mut w, layer);
         }
         w.end_object();
         let response = self.request("createSnapshot", w.finish().as_bytes())?;
         let snapshot: Snapshot = self.decode("createSnapshot", &response)?;
+        self.held.push(snapshot.snapshot);
+        for outdated in std::mem::take(&mut self.outdated) {
+            self.release(outdated)?;
+        }
         configs
             .iter()
             .map(|c| {
@@ -304,17 +308,13 @@ impl Session {
                     .find(|p| p.config_file_name == *c)
                     .ok_or_else(|| format!("{}: no project for {}", self.program, c.display()))
                     .and_then(|p| {
-                        let id = match (p.handle, &p.id) {
-                            (Some(handle), _) => ProjectId::Handle(handle),
-                            (None, Some(id)) => ProjectId::Id(id.clone()),
-                            (None, None) => {
-                                return Err(format!(
-                                    "{}: `createSnapshot` named no handle or id for {}",
-                                    self.program,
-                                    c.display()
-                                ));
-                            }
-                        };
+                        let id = p.id().ok_or_else(|| {
+                            format!(
+                                "{}: `createSnapshot` named no handle or id for {}",
+                                self.program,
+                                c.display()
+                            )
+                        })?;
                         let default = CompilerOptions::default();
                         let options = p.parsed.as_ref().map_or(&default, |c| &c.options);
                         let (root_files, errors) = p.parsed.as_ref().map_or_else(
@@ -324,6 +324,7 @@ impl Session {
                         Ok(Project {
                             snapshot: snapshot.snapshot,
                             id,
+                            config: p.config_file_name.clone(),
                             root_files,
                             paths: options.absolute_paths(),
                             node_resolution: options.node_resolution(),
@@ -453,6 +454,21 @@ impl Session {
         Ok(metadata.map(|m| m.is_from_external_library))
     }
 
+    /// Frees every snapshot but `kept`; where there is none, every one, but the last only once the
+    /// next one is open: the checker does not parse a file again whose text another snapshot holds.
+    ///
+    /// # Errors
+    /// The checker fails.
+    pub fn outdate(&mut self, kept: Option<u64>) -> Result<(), String> {
+        self.outdated.extend(self.held.pop_if(|_| kept.is_none()));
+        for held in self.held.clone() {
+            if Some(held) != kept {
+                self.release(held)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Frees a snapshot's programs in the checker.
     ///
     /// # Errors
@@ -463,7 +479,8 @@ impl Session {
             .key("snapshot")
             .write_number(snapshot)
             .end_object();
-        self.request("release", w.finish().as_bytes()).map(drop)
+        self.held.retain(|held| *held != snapshot);
+        self.ask("release", w.finish().as_bytes()).map(drop)
     }
 
     fn decode<'a, T: Deserialize<'a>>(&self, method: &str, bytes: &'a [u8]) -> Result<T, String> {
@@ -471,7 +488,26 @@ impl Session {
             .map_err(|e| format!("{}: `{method}` answered {e}", self.program))
     }
 
+    /// Whether a request has failed, after which the checker may answer no other.
+    #[must_use]
+    pub const fn failed(&self) -> bool {
+        self.failed
+    }
+
     fn request(&mut self, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+        if (self.is_unwanted.as_ref()).is_some_and(|IsUnwanted(is_unwanted)| is_unwanted()) {
+            return Err("nobody waits for this check any more".to_owned());
+        }
+        self.ask(method, payload)
+    }
+
+    fn ask(&mut self, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+        let answer = self.answer(method, payload);
+        self.failed |= answer.is_err();
+        answer
+    }
+
+    fn answer(&mut self, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
         let io = |e: std::io::Error| format!("{}: `{method}`: {e}", self.program);
         transport::write(
             &mut self.input,
@@ -541,7 +577,11 @@ fn case_sensitive(directory: &Path) -> bool {
 }
 
 mod modules;
+mod stop;
 mod transport;
+mod update;
+pub use stop::IsUnwanted;
+use update::write_layer;
 
 #[cfg(test)]
 mod tests;

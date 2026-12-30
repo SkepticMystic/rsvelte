@@ -8,7 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use rsvelte_typescript_api::{DiagnosticKind, Layer, Project, Session};
+use rsvelte_typescript_api::{DiagnosticKind, IsUnwanted, Layer, Project, Session};
 
 use super::{CheckRequest, untyped};
 use crate::type_checker::TypeChecker;
@@ -23,6 +23,8 @@ pub(super) struct Checked {
     pub(super) found: [Found; 3],
     /// The modules each document's imports read, by document, when asked to resolve them.
     pub(super) modules: Modules,
+    /// The project the session checked, which it still holds.
+    pub(super) project: Project,
 }
 
 /// The documents whose imports the processes resolve.
@@ -53,18 +55,25 @@ pub(super) struct Helpers {
 pub(super) type Idle = (Session, u64);
 
 impl Helpers {
-    fn session(&self, idle: &Mutex<Vec<Idle>>) -> Result<Session, String> {
+    /// A session that stops where `is_unwanted` says so.
+    fn session(
+        &self,
+        idle: &Mutex<Vec<Idle>>,
+        is_unwanted: Option<IsUnwanted>,
+    ) -> Result<Session, String> {
         let reused = idle
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .pop();
-        match reused {
+        let mut session = match reused {
             Some((mut session, snapshot)) => {
                 session.release(snapshot)?;
-                Ok(session)
+                session
             }
-            None => self.checker.session(&self.root),
-        }
+            None => self.checker.session(&self.root)?,
+        };
+        session.stop_when(is_unwanted);
+        Ok(session)
     }
 }
 
@@ -88,13 +97,14 @@ pub(super) fn check_shares(
     let shares = Shares::new(files, helpers.most, resolve);
     let idle = &Mutex::new(std::mem::take(&mut helpers.idle));
     let (shares, helpers) = (&shares, &helpers);
+    let is_unwanted = &session.is_unwanted().cloned();
     std::thread::scope(|scope| {
         let start = |count: usize| -> Vec<_> {
             shares.processes.store(count + 1, Ordering::Relaxed);
             (0..count)
                 .map(|_| {
                     scope.spawn(move || {
-                        let mut helper = helpers.session(idle)?;
+                        let mut helper = helpers.session(idle, is_unwanted.clone())?;
                         let project = helper.open(&[config], layer)?.remove(0);
                         let found = shares.check(&mut helper, &project)?;
                         Ok::<_, String>((found, (helper, project.snapshot)))
@@ -139,6 +149,7 @@ pub(super) fn check_shares(
         let checked = Checked {
             found: [program, syntactic, semantic],
             modules,
+            project,
         };
         Ok((checked, done))
     })
@@ -245,12 +256,7 @@ impl<'a> Shares<'a> {
         modules: &mut Modules,
     ) -> Result<(), String> {
         let files = &self.files[share];
-        found.extend(session.diagnostics(project, DiagnosticKind::Semantic, Some(files))?);
-        // As `tsc` and the language service, which add them to the semantic findings.
-        if project.emit_declarations {
-            let kind = DiagnosticKind::Declaration;
-            found.extend(session.diagnostics(project, kind, Some(files))?);
-        }
+        found.extend(findings(session, project, files)?);
         if let Some(Resolving {
             req,
             paths,
@@ -268,6 +274,24 @@ impl<'a> Shares<'a> {
         }
         Ok(())
     }
+}
+
+/// The semantic and declaration findings of `files`.
+pub(super) fn findings(
+    session: &mut Session,
+    project: &Project,
+    files: &[&Path],
+) -> Result<Found, String> {
+    let mut found = Vec::new();
+    for files in files.chunks(session.most_files()) {
+        found.extend(session.diagnostics(project, DiagnosticKind::Semantic, Some(files))?);
+        // As `tsc` and the language service, which add them to the semantic findings.
+        if project.emit_declarations {
+            let kind = DiagnosticKind::Declaration;
+            found.extend(session.diagnostics(project, kind, Some(files))?);
+        }
+    }
+    Ok(found)
 }
 
 #[cfg(test)]

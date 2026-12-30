@@ -3,10 +3,11 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use base::{BaseProject, base_project};
+use kept::Lent;
+use open::OpenProject;
 use overlay::{overlay_roots, tsconfig_json};
 use oxc_allocator::Allocator;
 use oxc_parser::Parser;
@@ -16,6 +17,7 @@ use rsvelte_kernel::source::paths;
 use rsvelte_kernel::source::positions::{LineBreaks, LineIndex, Span};
 use rsvelte_typescript_api::{Layer, Position, Project, Session};
 use shares::{Checked, Helpers, Idle, Resolving, check_shares};
+use temporary::TemporaryDirectory;
 use untyped::reread::{Rereading, apart};
 use untyped::{UntypedDocuments, UntypedImport};
 
@@ -70,8 +72,6 @@ pub(crate) struct Report {
     pub root: PathBuf,
 }
 
-static RUN: AtomicU32 = AtomicU32::new(0);
-
 /// The directory beside each project root that holds the files rsvelte adds, such as the
 /// declarations. It exists only in the checker's file layer.
 const OVERLAY: &str = ".rsvelte";
@@ -90,8 +90,11 @@ impl Tsc {
         if req.env.content_mapper.is_none() && req.mapped_files.iter().any(Option::is_some) {
             return Err("content-mapped inputs require a mapper executable".into());
         }
+        if let Some(found) = self.check_part(req) {
+            return found;
+        }
         // Only what the mapper process reads is on the disk: its package and the projections.
-        in_temporary_directory("rsvelte-tsc", |dir| self.check_with(dir, req))
+        self.check_with(TemporaryDirectory::new("rsvelte-tsc")?, req)
     }
 
     /// The tsconfig, and where a document with a relative path is: beside the tsconfig, else in
@@ -112,13 +115,17 @@ impl Tsc {
         }
     }
 
-    fn check_with(&self, support: &Path, req: &CheckRequest<'_>) -> Result<Report, String> {
+    fn check_with(
+        &self,
+        support: TemporaryDirectory,
+        req: &CheckRequest<'_>,
+    ) -> Result<Report, String> {
         let (base, root) = self.root()?;
         let paths: Vec<PathBuf> = (0..req.files.len())
             .map(|i| req.checked_path(&root, i))
             .collect();
         let overlay = root.join(OVERLAY);
-        let (mut layer, store, declarations) = layer(req, support, &root, &overlay, &paths)?;
+        let (mut layer, store, declarations) = layer(req, &support.path, &root, &overlay, &paths)?;
         let failed = |e: String| format!("{e}; rsvelte needs {CONTRACT}");
         let _p = measurement::phase("ts.tsc");
         let javascript = untyped::javascript_documents(req, &root, &paths);
@@ -176,7 +183,11 @@ impl Tsc {
         } else {
             left.reused(req, (&root, &paths), &layer, &config)
         };
-        let helpers = self.helpers(paths.len(), &root, left.open);
+        let mut helpers = self.helpers(paths.len(), &root, left.open);
+        if session.checks > 0 {
+            // Another process would start, and parse every file, to save less than that.
+            helpers.most = 1;
+        }
         let shares = (config.as_path(), opened);
         let (mut checked, idle) =
             check_shares(&mut session, helpers, shares, &layer, &files, resolve).map_err(failed)?;
@@ -194,10 +205,18 @@ impl Tsc {
             }
             reading = known;
         }
-        // The session ends when it drops, which frees the snapshot with the process.
         let unloaded = unloaded(&paths, &files, &documents.external);
         let untyped = (reading.untyped.as_slice(), own.reports_untyped);
-        let diagnostics = self.findings(req, checked, &index, &unloaded, untyped)?;
+        let diagnostics = self.findings(req, checked.found, &index, &unloaded, untyped)?;
+        // Where an import may be untyped, a text decides more than what its own file says.
+        let is_open = base.is_some() && session.is_kept() && !documents.any();
+        session.open = is_open.then(|| OpenProject {
+            project: checked.project,
+            support,
+            store,
+            root: root.clone(),
+            texts: layer.files,
+        });
         Ok(Report {
             diagnostics,
             unloaded,
@@ -241,12 +260,12 @@ impl Tsc {
         overlay: (&Path, &Path),
         (javascript, paths): (&HashSet<PathBuf>, &[PathBuf]),
         layer: &mut Layer,
-    ) -> Result<(Session, Left, BaseProject), String> {
+    ) -> Result<(Lent, Left, BaseProject), String> {
         let listed = (self.listed.lock())
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         let Some(listed) = listed else {
-            let mut session = self.checker.session(root)?;
+            let mut session = self.session(root)?;
             let own = base_project(&mut session, base, req, overlay, javascript, paths, layer)?;
             return Ok((session, Left::default(), own));
         };
@@ -270,18 +289,17 @@ impl Tsc {
         Ok((session, Left { open, check: None }, own))
     }
 
-    /// The errors of `checked`, at the lines of the documents `index` names, with what
+    /// The errors of what a check found, at the lines of the documents `index` names, with what
     /// TypeScript says of each `untyped` import where TS7016 is `reported`, but none in a document
     /// TypeScript does not load.
     fn findings(
         &self,
         req: &CheckRequest<'_>,
-        checked: Checked,
+        [program, syntactic, semantic]: [shares::Found; 3],
         index: &HashMap<&Path, usize>,
         unloaded: &[bool],
         (untyped, reported): (&[UntypedImport<'_>], bool),
     ) -> Result<Vec<TypeScriptDiagnostic>, String> {
-        let [program, syntactic, semantic] = checked.found;
         let lines: Vec<LineIndex> = (0..req.files.len())
             .map(|i| LineIndex::with_breaks(req.text(i), LineBreaks::Ecmascript))
             .collect();
@@ -396,27 +414,6 @@ fn as_on_disk(
 /// How long opening a project may take before its helpers open it before the check's cost is
 /// known: waiting to measure the cost delays them by about as long.
 const AT_ONCE: Duration = Duration::from_millis(500);
-
-/// Runs `work` in a new temporary directory, given by its real path, as the checker names files,
-/// and removes the directory after.
-fn in_temporary_directory<T>(
-    prefix: &str,
-    work: impl FnOnce(&Path) -> Result<T, String>,
-) -> Result<T, String> {
-    let dir = std::env::temp_dir().join(format!(
-        "{prefix}-{}-{}",
-        std::process::id(),
-        RUN.fetch_add(1, Ordering::Relaxed)
-    ));
-    let io = |e: std::io::Error| format!("{}: {e}", dir.display());
-    std::fs::create_dir_all(&dir).map_err(io)?;
-    let result = paths::canonicalize(&dir)
-        .map_err(io)
-        .and_then(|real| work(&real));
-    // Best effort: a leftover temporary directory does not affect the result.
-    drop(std::fs::remove_dir_all(&dir));
-    result
-}
 
 /// Each process parses the whole program again, so a few documents are not worth one more.
 const FILES_PER_PROCESS: usize = 50;
@@ -566,14 +563,18 @@ fn unlocated(checker: &TypeChecker, d: &rsvelte_typescript_api::Diagnostic) -> S
 
 mod base;
 mod declared;
+mod kept;
 mod mapped;
+mod open;
 mod overlay;
 mod package_imports;
 mod project;
 mod script_module;
 mod selection;
 mod shares;
+mod temporary;
 mod untyped;
+pub use kept::KeptChecker;
 pub(crate) use mapped::ContentMappedInput;
 pub(crate) use project::Listed;
 pub(crate) use untyped::{CheckedImport, checked_imports};
