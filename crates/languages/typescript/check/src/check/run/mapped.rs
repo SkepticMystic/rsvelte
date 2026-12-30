@@ -201,6 +201,18 @@ fn store_json(req: &CheckRequest<'_>, root: &Path, paths: &[PathBuf], faces: &Fa
     output.finish()
 }
 
+/// Writes the store with `faces` at `store`.
+pub(super) fn write_store(
+    req: &CheckRequest<'_>,
+    root: &Path,
+    paths: &[PathBuf],
+    faces: &Faces,
+    store: &Path,
+) -> Result<(), String> {
+    std::fs::write(store, store_json(req, root, paths, faces))
+        .map_err(|e| format!("{}: {e}", store.display()))
+}
+
 /// Writes the store with `faces` beside `store`. The mapper reads a store once per options, so
 /// the store of each `pass` has a name of its own.
 pub(super) fn write_faces(
@@ -211,8 +223,7 @@ pub(super) fn write_faces(
     (store, pass): (&Path, u32),
 ) -> Result<PathBuf, String> {
     let path = store.with_file_name(format!("projections-{pass}.json"));
-    std::fs::write(&path, store_json(req, root, paths, faces))
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    write_store(req, root, paths, faces, &path)?;
     Ok(path)
 }
 
@@ -226,8 +237,7 @@ pub(super) fn write_mapper(
     root: &Path,
     paths: &[PathBuf],
 ) -> Result<PathBuf, String> {
-    std::fs::write(store, store_json(req, root, paths, &Faces::new()))
-        .map_err(|e| format!("{}: {e}", store.display()))?;
+    write_store(req, root, paths, &Faces::new(), store)?;
     let package = support.join(super::MAPPER_PACKAGE);
     std::fs::create_dir_all(&package).map_err(|e| e.to_string())?;
     std::fs::write(

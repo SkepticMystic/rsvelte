@@ -1,19 +1,23 @@
 //! The type check of `rsvelte typecheck`, run in each workspace folder on the editor's texts.
 //! After a change and a pause, the folder's project is checked again, and the editor gets the
 //! errors of every file of it, as `rsvelte typecheck` prints them. Each check reads the disk again,
-//! so nothing has to notice what changed there; only the checker's process stays.
+//! so nothing has to notice what changed there; only the checker's process stays. The errors of the
+//! open documents come before that, from the project as the last check read it.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use oxc_language_server::uri_utils::{file_path_to_uri, uri_to_file_path};
+use rsvelte_kernel::computation::pipeline::DocumentResult;
+use rsvelte_kernel::computation::registry::Registry;
 use rsvelte_kernel::diagnostics::{Diagnostic as Found, Severity};
+use rsvelte_kernel::source::document::Document;
 use rsvelte_typescript_check::{KeptChecker, KeptCheckers};
 use tokio::sync::Notify;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout, timeout_at};
 use tower_lsp_server::gen_lsp_types::{
     Code, Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
     DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
@@ -23,6 +27,7 @@ use tower_lsp_server::gen_lsp_types::{
 use tower_lsp_server::jsonrpc::Result;
 use tower_lsp_server::{Client, LanguageServer};
 
+use super::super::TYPECHECK;
 use super::folders::{Folder, folders, real};
 use super::plugins::{Current, Level, Plugins};
 use crate::commands::typecheck::{self, Checked};
@@ -30,7 +35,10 @@ use crate::configuration;
 
 /// How long nothing changes before a check, so that typing checks once, not once per key.
 const PAUSE: Duration = Duration::from_millis(200);
-/// How long after the first change a check begins, though changes go on.
+/// How long nothing changes after the open documents are checked and before the rest of the
+/// project is, which takes many times longer.
+const REST: Duration = Duration::from_millis(500);
+/// How long after the first change a check begins, or goes on, though changes go on.
 const LONGEST: Duration = Duration::from_secs(5);
 
 pub(super) struct TypeCheck {
@@ -40,14 +48,18 @@ pub(super) struct TypeCheck {
 }
 
 #[derive(Default)]
-struct State {
+pub(super) struct State {
     folders: Mutex<Vec<Folder>>,
     /// The editor's text of each open document, by the document's real path, with its URI.
-    open: Mutex<HashMap<PathBuf, (Uri, String)>>,
+    open: Mutex<Open>,
     /// Whether the next check publishes every error again: an editor may drop some without a word,
     /// such as those of a document that closes.
     shows_all: AtomicBool,
     changed: Notify,
+    /// Whether something changed since the last check read the texts.
+    is_old: AtomicBool,
+    /// The checks have stopped, with nothing left of them on the disk.
+    ended: Notify,
     /// The editor asked the server to shut down, so no check is wanted.
     stopped: AtomicBool,
 }
@@ -57,13 +69,38 @@ impl State {
     fn show_all(&self) {
         self.shows_all.store(true, Ordering::Relaxed);
     }
+
+    fn change(&self) {
+        self.is_old.store(true, Ordering::Relaxed);
+        self.changed.notify_one();
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+        self.change();
+    }
+
+    /// Stops the checks, and waits until nothing of them is left on the disk: the process ends
+    /// soon, and with it what removes their files. A checker that hangs, or opens a project, does
+    /// not keep the editor waiting.
+    pub(super) async fn end(&self) {
+        self.stop();
+        drop(timeout(PAUSE, self.ended.notified()).await);
+    }
 }
 
+/// The editor's texts of the open documents by their real paths, each with its URI.
+type Open = HashMap<PathBuf, (Uri, String)>;
+/// The errors of files by their paths, each with the URI the editor knows it by.
+type Errors = HashMap<PathBuf, (Uri, Vec<Diagnostic>)>;
+/// The errors of each file that has any in the editor, by its URI.
+type Shown = HashMap<Uri, Vec<Diagnostic>>;
+
 impl TypeCheck {
-    pub(super) fn new(client: Client, plugins: Current) -> Self {
+    pub(super) const fn new(client: Client, plugins: Current, state: Arc<State>) -> Self {
         Self {
             client,
-            state: Arc::default(),
+            state,
             plugins,
         }
     }
@@ -82,7 +119,7 @@ impl TypeCheck {
             }
         }
         drop(open);
-        self.state.changed.notify_one();
+        self.state.change();
     }
 }
 
@@ -108,17 +145,17 @@ impl LanguageServer for TypeCheck {
     }
 
     async fn initialized(&self, _: InitializedParams) {
-        tokio::spawn(check_on_change(
-            self.client.clone(),
-            Arc::clone(&self.state),
-            self.plugins.clone(),
-        ));
-        self.state.changed.notify_one();
+        let (client, state) = (self.client.clone(), Arc::clone(&self.state));
+        let plugins = self.plugins.clone();
+        tokio::spawn(async move {
+            check_until_stopped(&client, &state, plugins).await;
+            state.ended.notify_one();
+        });
+        self.state.change();
     }
 
     fn shutdown(&self) -> impl Future<Output = Result<()>> + Send {
-        self.state.stopped.store(true, Ordering::Relaxed);
-        self.state.changed.notify_one();
+        self.state.stop();
         std::future::ready(Ok(()))
     }
 
@@ -150,7 +187,7 @@ impl LanguageServer for TypeCheck {
 
     async fn did_save(&self, _: DidSaveTextDocumentParams) {
         self.state.show_all();
-        self.state.changed.notify_one();
+        self.state.change();
     }
 
     async fn did_close(
@@ -164,24 +201,27 @@ impl LanguageServer for TypeCheck {
 
     async fn did_change_watched_files(&self, _: DidChangeWatchedFilesParams) {
         self.state.show_all();
-        self.state.changed.notify_one();
+        self.state.change();
     }
 }
 
 /// Checks each folder after each change of a text or a setting, until the editor asks the server
 /// to shut down.
-async fn check_on_change(client: Client, state: Arc<State>, mut plugins: Current) {
-    // The errors of each file that has any in the editor now.
-    let mut shown: HashMap<Uri, Vec<Diagnostic>> = HashMap::new();
-    let folders: Vec<_> = (lock(&state.folders).iter())
-        .map(|folder| (folder.clone(), KeptChecker::default()))
-        .collect();
-    while !state.stopped.load(Ordering::Relaxed) {
+async fn check_until_stopped(client: &Client, state: &Arc<State>, mut plugins: Current) {
+    let mut projects = Project::all(state);
+    let mut shown = Shown::new();
+    // When the first change came that no check of everything has read.
+    let mut first = None;
+    loop {
         tokio::select! {
             () = state.changed.notified() => {}
             Ok(()) = plugins.changed() => state.show_all(),
         }
+        if state.stopped.load(Ordering::Relaxed) {
+            return;
+        }
         // A change in the pause joins this check, and the pause starts again.
+        let latest = *first.get_or_insert_with(Instant::now) + LONGEST;
         let typing = async {
             while timeout(PAUSE, state.changed.notified()).await.is_ok() {
                 if state.stopped.load(Ordering::Relaxed) {
@@ -189,135 +229,285 @@ async fn check_on_change(client: Client, state: Arc<State>, mut plugins: Current
                 }
             }
         };
-        drop(timeout(LONGEST, typing).await);
+        drop(timeout_at(latest, typing).await);
         if state.stopped.load(Ordering::Relaxed) {
             return;
         }
-        let folders = folders.clone();
-        let open = lock(&state.open).clone();
-        let wanted = Arc::clone(&plugins.borrow_and_update());
-        let checked = tokio::task::spawn_blocking(move || {
-            (folders.iter())
-                .map(|(folder, kept)| check(folder, &open, &wanted, kept))
-                .collect::<Vec<_>>()
-        })
-        .await;
-        let checked = match checked {
-            Ok(checked) => checked,
-            Err(panic) => {
-                let message = format!("rsvelte typecheck panicked: {panic}");
-                client.log_message(MessageType::Error, message).await;
-                continue;
-            }
+        let texts = Texts::now(state, &mut plugins);
+        // Of every folder, so that none waits for the whole of another.
+        let check_open = |projects: &mut [Project], texts: &Texts| {
+            let answers = projects.iter_mut().map(|project| project.check_open(texts));
+            answers.fold(false, std::ops::BitOr::bitor)
         };
-        let mut now = HashMap::new();
-        for found in checked {
-            match found {
-                Ok(found) => now.extend(found),
-                Err(error) => {
-                    let message = format!("rsvelte typecheck: {error}");
-                    client.log_message(MessageType::Warning, message).await;
-                }
-            }
+        let has_answer = run(client, &mut projects, &mut shown, texts, check_open).await;
+        let rest = latest.min(Instant::now() + REST);
+        if has_answer
+            && Instant::now() < rest
+            && timeout_at(rest, state.changed.notified()).await.is_ok()
+        {
+            // For the next check.
+            state.changed.notify_one();
+            continue;
         }
-        let cleared: Vec<_> = (shown.keys())
-            .filter(|uri| !now.contains_key(*uri))
-            .map(|uri| (uri.clone(), Vec::new()))
-            .collect();
-        // Through a link a file has another URI, which an editor may show in the same place.
-        let is_linked =
-            (lock(&state.folders).windows(2)).any(|f| f.iter().any(|f| f.given != f.real));
-        let shows_all = state.shows_all.swap(false, Ordering::Relaxed) || is_linked;
-        let open: Vec<Uri> = (lock(&state.open).values())
-            .map(|(uri, _)| uri.clone())
-            .collect();
-        // The editor still has those that are the same, which are most of a large project's,
-        // but for a document that is edited: it may drop an error with the text it marks.
-        let changed: Vec<_> = (now.iter())
-            .filter(|(uri, found)| {
-                shows_all || open.contains(uri) || shown.get(*uri) != Some(found)
-            })
-            .map(|(uri, found)| (uri.clone(), found.clone()))
-            .collect();
-        shown = now;
-        // The cleared first, since an editor may show two spellings of a file's URI in one place.
-        for mut files in [cleared, changed] {
-            // In the same order each time, so an editor's list does not shuffle.
-            files.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
-            for (uri, diagnostics) in files {
-                client.publish_diagnostics(uri, diagnostics, None).await;
+        if state.stopped.load(Ordering::Relaxed) {
+            return;
+        }
+        // Where nothing answers in the meantime, a check goes on, as it is the only answer.
+        let latest = if has_answer { latest } else { Instant::now() };
+        let texts = Texts::now(state, &mut plugins);
+        let check = move |projects: &mut [Project], texts: &Texts| {
+            (projects.iter_mut()).all(|project| project.check(texts, latest))
+        };
+        if run(client, &mut projects, &mut shown, texts, check).await {
+            first = None;
+        }
+    }
+}
+
+/// Runs `check` on a thread that it may block, and publishes the errors it changes once it is done;
+/// whether it is, also by a panic.
+async fn run(
+    client: &Client,
+    projects: &mut Vec<Project>,
+    shown: &mut Shown,
+    texts: Texts,
+    check: impl FnOnce(&mut [Project], &Texts) -> bool + Send + 'static,
+) -> bool {
+    let state = Arc::clone(&texts.state);
+    let mut taken = std::mem::take(projects);
+    let checked = tokio::task::spawn_blocking(move || (check(&mut taken, &texts), taken)).await;
+    let is_done = match checked {
+        Ok((is_done, checked)) => {
+            *projects = checked;
+            is_done
+        }
+        Err(panic) => {
+            let message = format!("rsvelte typecheck panicked: {panic}");
+            client.log_message(MessageType::Error, message).await;
+            *projects = Project::all(&state);
+            return true;
+        }
+    };
+    if !is_done {
+        return false;
+    }
+    let mut now = HashMap::new();
+    for project in projects {
+        if let Some(error) = project.error.take() {
+            let message = format!("rsvelte typecheck: {error}");
+            client.log_message(MessageType::Warning, message).await;
+        }
+        // Of a file in two folders, the errors of the later one count.
+        now.extend(project.found.values().cloned());
+    }
+    publish(client, &state, shown, now).await;
+    true
+}
+
+/// What a check reads of the editor.
+struct Texts {
+    state: Arc<State>,
+    open: Open,
+    plugins: Arc<Plugins>,
+}
+
+impl Texts {
+    fn now(state: &Arc<State>, plugins: &mut Current) -> Self {
+        state.is_old.store(false, Ordering::Relaxed);
+        Self {
+            state: Arc::clone(state),
+            open: lock(&state.open).clone(),
+            plugins: Arc::clone(&plugins.borrow_and_update()),
+        }
+    }
+
+    fn of(&self, path: &Path) -> Option<String> {
+        self.open.get(&real(path)?).map(|(_, text)| text.clone())
+    }
+
+    /// Replaces the errors in `found` of each document of `results`, which is in `folder`.
+    fn add(&self, folder: &Folder, results: Vec<(Document, DocumentResult)>, found: &mut Errors) {
+        for (document, result) in results {
+            let path = document.file_path();
+            let component = path.extension().is_some_and(|e| e == "svelte");
+            let diagnostics: Vec<_> = (result.outputs.iter())
+                .flat_map(|(_, output)| {
+                    (output.diagnostics.iter())
+                        .chain(output.findings.iter().map(|finding| &finding.diagnostic))
+                })
+                .filter_map(|d| {
+                    let severity = if component {
+                        shown_as(d, &self.plugins)?
+                    } else {
+                        d.severity
+                    };
+                    Some(diagnostic(&document.text, d, severity))
+                })
+                .chain(result.panic.as_deref().map(panicked))
+                .collect();
+            found.remove(path);
+            if !diagnostics.is_empty()
+                && let Some(uri) = uri_of(path, folder, &self.open)
+            {
+                found.insert(path.to_owned(), (uri, diagnostics));
             }
         }
     }
 }
 
-/// The errors of each file of the project in `folder` that has any, by the file's URI, as
-/// `rsvelte typecheck` run in `folder` finds them in the editor's texts. `kept` holds the checker
-/// from one check to the next.
-fn check(
-    folder: &Folder,
-    open: &HashMap<PathBuf, (Uri, String)>,
-    plugins: &Plugins,
-    kept: &KeptChecker,
-) -> std::result::Result<HashMap<Uri, Vec<Diagnostic>>, String> {
-    let installation = super::super::installation(super::super::TYPECHECK);
-    let (reg, _) = crate::configured_registry(
-        &configuration::Options::default(),
-        &[],
-        installation,
-        &folder.given,
-    )?;
-    for keeps in reg.contributions::<KeptCheckers>() {
-        keeps.get_or_init(|| kept.clone());
+/// The project of a workspace folder, and what one check leaves for the next.
+struct Project {
+    folder: Folder,
+    checker: KeptChecker,
+    /// The last check's configuration, and the files it checked.
+    last: Option<(Registry, HashSet<PathBuf>)>,
+    /// The errors of each file that has any.
+    found: Errors,
+    /// Why the last check could not run.
+    error: Option<String>,
+}
+
+impl Project {
+    fn all(state: &State) -> Vec<Self> {
+        let new = |folder: &Folder| Self {
+            folder: folder.clone(),
+            checker: KeptChecker::default(),
+            last: None,
+            found: Errors::new(),
+            error: None,
+        };
+        lock(&state.folders).iter().map(new).collect()
     }
-    let text = |path: &Path| {
-        let path = real(path)?;
-        open.get(&path).map(|(_, text)| text.clone())
-    };
-    let mut found = HashMap::new();
-    let run = || typecheck::check(&reg, super::super::TYPECHECK, &text);
-    let checked = run();
-    let checked = if kept.take_failure() { run() } else { checked };
-    match checked? {
-        Checked::Files(files) => {
-            for (document, result) in files {
-                let path = document.file_path();
-                let component = path.extension().is_some_and(|e| e == "svelte");
-                let diagnostics: Vec<_> = (result.outputs.iter())
-                    .flat_map(|(_, output)| {
-                        (output.diagnostics.iter())
-                            .chain(output.findings.iter().map(|finding| &finding.diagnostic))
-                    })
-                    .filter_map(|d| {
-                        let severity = if component {
-                            shown_as(d, plugins)?
-                        } else {
-                            d.severity
-                        };
-                        Some(diagnostic(&document.text, d, severity))
-                    })
-                    .chain(result.panic.as_deref().map(panicked))
+
+    /// Checks the open documents in the project as the last check read it; whether that answers.
+    fn check_open(&mut self, texts: &Texts) -> bool {
+        let Some((reg, files)) = &self.last else {
+            return false;
+        };
+        let open: Vec<PathBuf> = (texts.open.keys())
+            .filter(|path| files.contains(*path))
+            .cloned()
+            .collect();
+        if open.is_empty() {
+            return false;
+        }
+        let check = || typecheck::check_files(reg, open, TYPECHECK, &|path| texts.of(path));
+        let Some(Ok(results)) = self.checker.part(check) else {
+            return false;
+        };
+        texts.add(&self.folder, results, &mut self.found);
+        true
+    }
+
+    /// Checks the project as `rsvelte typecheck` run in the folder does; false where a change
+    /// before `latest` stopped that.
+    fn check(&mut self, texts: &Texts, latest: Instant) -> bool {
+        let is_stopped = Arc::<AtomicBool>::default();
+        self.checker.stop_when({
+            let (state, is_stopped) = (Arc::clone(&texts.state), Arc::clone(&is_stopped));
+            move || {
+                let is_unwanted = state.stopped.load(Ordering::Relaxed)
+                    || state.is_old.load(Ordering::Relaxed) && Instant::now() < latest;
+                is_stopped.fetch_or(is_unwanted, Ordering::Relaxed);
+                is_unwanted
+            }
+        });
+        let checked = self.read(texts);
+        if is_stopped.load(Ordering::Relaxed) {
+            return false;
+        }
+        (self.last, self.found) = match checked {
+            Ok((reg, files, found)) => {
+                // A checker holds the whole program, so one stays only where a document is open.
+                let is_here =
+                    |path: &PathBuf| files.contains(path) || path.starts_with(&self.folder.real);
+                if !texts.open.keys().any(is_here) {
+                    self.checker = KeptChecker::default();
+                }
+                // Where no check took the checker from the listing, `reg` holds it until it drops.
+                (self.checker.has_project().then_some((reg, files)), found)
+            }
+            Err(error) => {
+                self.error = Some(error);
+                (None, Errors::new())
+            }
+        };
+        true
+    }
+
+    /// The configuration as it is now, the files it checks, and the errors of each that has any,
+    /// as `rsvelte typecheck` run in the folder finds them in the editor's texts.
+    fn read(&self, texts: &Texts) -> std::result::Result<Read, String> {
+        let installation = super::super::installation(TYPECHECK);
+        let (reg, _) = crate::configured_registry(
+            &configuration::Options::default(),
+            &[],
+            installation,
+            &self.folder.given,
+        )?;
+        for keeps in reg.contributions::<KeptCheckers>() {
+            keeps.get_or_init(|| self.checker.clone());
+        }
+        let run = || typecheck::check(&reg, TYPECHECK, &|path| texts.of(path));
+        let checked = run();
+        let checked = if self.checker.take_failure() {
+            run()
+        } else {
+            checked
+        };
+        let mut files = HashSet::new();
+        let mut found = Errors::new();
+        match checked? {
+            Checked::Files(results) => {
+                files = (results.iter())
+                    .map(|(document, _)| document.file_path().to_owned())
                     .collect();
-                if let (false, Some(uri)) = (diagnostics.is_empty(), uri_of(path, folder, open)) {
-                    found.insert(uri, diagnostics);
+                texts.add(&self.folder, results, &mut found);
+            }
+            Checked::Problems(problems) => {
+                for (path, problem) in problems {
+                    let text = std::fs::read_to_string(&path)
+                        .map_err(|e| format!("{}: {e}", path.display()))?;
+                    if let Some(uri) = uri_of(&path, &self.folder, &texts.open) {
+                        let (_, found) = found.entry(path).or_insert_with(|| (uri, Vec::new()));
+                        found.push(diagnostic(&text, &problem, problem.severity));
+                    }
                 }
             }
         }
-        Checked::Problems(problems) => {
-            for (path, problem) in problems {
-                let text = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
-                if let Some(uri) = uri_of(&path, folder, open) {
-                    found.entry(uri).or_insert_with(Vec::new).push(diagnostic(
-                        &text,
-                        &problem,
-                        problem.severity,
-                    ));
-                }
-            }
+        Ok((reg, files, found))
+    }
+}
+
+type Read = (Registry, HashSet<PathBuf>, Errors);
+
+/// Publishes the errors that there are `now` where the editor does not show them yet.
+async fn publish(client: &Client, state: &State, shown: &mut Shown, now: Shown) {
+    let cleared: Vec<_> = (shown.keys())
+        .filter(|uri| !now.contains_key(*uri))
+        .map(|uri| (uri.clone(), Vec::new()))
+        .collect();
+    // Through a link a file has another URI, which an editor may show in the same place.
+    let is_linked = (lock(&state.folders).windows(2)).any(|f| f.iter().any(|f| f.given != f.real));
+    let shows_all = state.shows_all.swap(false, Ordering::Relaxed) || is_linked;
+    let open: Vec<Uri> = (lock(&state.open).values())
+        .map(|(uri, _)| uri.clone())
+        .collect();
+    // The editor still has those that are the same, which are most of a large project's, but
+    // for a document that is edited: it may drop an error with the text it marks.
+    let changed: Vec<_> = (now.iter())
+        .filter(|(uri, found)| shows_all || open.contains(uri) || shown.get(*uri) != Some(found))
+        .map(|(uri, found)| (uri.clone(), found.clone()))
+        .collect();
+    *shown = now;
+    // The cleared first, since an editor may show two spellings of a file's URI in one place.
+    for mut files in [cleared, changed] {
+        // In the same order each time, so an editor's list does not shuffle.
+        files.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+        for (uri, diagnostics) in files {
+            client.publish_diagnostics(uri, diagnostics, None).await;
         }
     }
-    Ok(found)
 }
 
 /// How the editor wants `found` in a component shown, or `None` for not at all.
@@ -341,7 +531,7 @@ fn shown_as(found: &Found, plugins: &Plugins) -> Option<Severity> {
 
 /// The URI the editor knows `path` by: an open document's, else the path below the folder as the
 /// editor names the folder, else the file's own.
-fn uri_of(path: &Path, folder: &Folder, open: &HashMap<PathBuf, (Uri, String)>) -> Option<Uri> {
+fn uri_of(path: &Path, folder: &Folder, open: &Open) -> Option<Uri> {
     let real = real(path);
     if let Some((uri, _)) = real.as_ref().and_then(|real| open.get(real)) {
         return Some(uri.clone());
@@ -401,3 +591,6 @@ fn panicked(panic: &str) -> Diagnostic {
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
+
+#[cfg(test)]
+mod tests;

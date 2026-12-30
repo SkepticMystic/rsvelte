@@ -18,7 +18,7 @@ use super::kept::Lent;
 use super::mapped::{normalized, package_json, write_declared, write_files, write_no_mappers};
 use super::package_imports::{self, Reading, WriteOptions};
 use super::selection::Selected;
-use super::{BaseProject, OVERLAY_CONFIG, declared, in_temporary_directory, untyped};
+use super::{BaseProject, OVERLAY_CONFIG, TemporaryDirectory, declared, untyped};
 use crate::check::{MappedLanguage, Tsc, TypeScriptEnv};
 
 impl Tsc {
@@ -37,9 +37,8 @@ impl Tsc {
             .map_err(|e| format!("{}: {e}", config.display()))?;
         *(self.languages.lock()).unwrap_or_else(std::sync::PoisonError::into_inner) =
             languages.iter().filter_map(|l| l.env.clone()).collect();
-        in_temporary_directory("rsvelte-project", |dir| {
-            root_files(self, &config, languages, dir)
-        })
+        let directory = TemporaryDirectory::new("rsvelte-project")?;
+        root_files(self, &config, languages, &directory.path)
     }
 
     /// The envs of the languages the project's listing named.
@@ -57,8 +56,6 @@ fn root_files(
     dir: &Path,
 ) -> Result<Project, String> {
     let io = |path: &Path, e: std::io::Error| format!("{}: {e}", path.display());
-    // The checker names the project by its real path, such as `/private/var` for `/var`.
-    let dir = &rsvelte_kernel::source::paths::canonicalize(dir).map_err(|e| io(dir, e))?;
     let root = config.parent().ok_or("a tsconfig has a directory")?;
     let mut layer = Layer::default();
     for (i, language) in languages.iter().enumerate() {

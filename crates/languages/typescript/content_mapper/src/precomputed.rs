@@ -24,6 +24,8 @@ struct Options {
 /// What the options of a project name.
 struct Named {
     store: Option<Store>,
+    /// Where the host writes the projections of the texts that change after it wrote the store.
+    changed: Option<PathBuf>,
     declared: Vec<String>,
     /// The `references`, as a projection names them.
     header: String,
@@ -32,16 +34,17 @@ struct Named {
 impl Named {
     fn read(raw: &str) -> Result<Self, String> {
         let options: Options = serde_json::from_str(raw).map_err(|e| e.to_string())?;
-        let read = |path: String| -> Result<Store, String> {
-            let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
-            serde_json::from_slice(&bytes).map_err(|e| e.to_string())
-        };
         let mut header = String::new();
         for path in &options.references {
             writeln!(header, "/// <reference path=\"{path}\" />").map_err(|e| e.to_string())?;
         }
         Ok(Self {
-            store: options.projections.map(read).transpose()?,
+            store: (options.projections.as_deref().map(Path::new))
+                .map(Store::read)
+                .transpose()?,
+            changed: options
+                .projections
+                .map(|store| changed_beside(store.as_ref())),
             declared: options.declared,
             header,
         })
@@ -63,6 +66,20 @@ const MOST_PROJECTS: usize = 8;
 #[derive(Deserialize)]
 struct Store {
     files: HashMap<String, Projection>,
+}
+
+impl Store {
+    fn read(path: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        serde_json::from_slice(&bytes).map_err(|e| e.to_string())
+    }
+}
+
+/// The store beside `store` of the projections of the texts that changed since, which a host that
+/// keeps the project open writes before it names the changed files to the checker.
+#[must_use]
+pub fn changed_beside(store: &Path) -> PathBuf {
+    store.with_file_name("changed-projections.json")
 }
 
 #[derive(Deserialize)]
@@ -91,7 +108,8 @@ pub fn serve_precomputed_or(
     mut missing: impl FnMut(crate::Input<'_>, &mut StructuredDataWriter) -> Result<(), String>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     // A store is read once per project options, when the first file is transformed; a host that
-    // rewrites a store changes another option, which the checker folds into its cache key too.
+    // rewrites a store changes another option, which the checker folds into its cache key too. A
+    // text that changes needs neither, since the checker's cache tells texts apart.
     let mut projects: HashMap<String, Named> = HashMap::new();
     let transform = |input: crate::Input<'_>, output: &mut StructuredDataWriter| {
         // A project without options, such as one a plain `tsc` run opens, projects every file.
@@ -107,7 +125,15 @@ pub fn serve_precomputed_or(
         }
         let named = &projects[raw];
         let stored = (named.store.as_ref()).and_then(|store| store.files.get(input.file_name));
-        let Some(projection) = stored else {
+        // Another text of a file the store holds is one that changed since.
+        let changed = match (stored, &named.changed) {
+            (Some(stored), Some(changed)) if stored.source != input.content => {
+                Store::read(changed).ok()
+            }
+            _ => None,
+        };
+        let changed = (changed.as_ref()).and_then(|store| store.files.get(input.file_name));
+        let Some(projection) = changed.or(stored) else {
             if let Some(declaration) = named.declaration(input.file_name) {
                 write_exports(&declaration, output);
                 return Ok(());

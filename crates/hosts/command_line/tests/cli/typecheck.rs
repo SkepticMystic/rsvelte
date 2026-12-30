@@ -245,6 +245,31 @@ fn typecheck_reports_the_errors_of_the_tsconfig_instead_of_the_files() {
     );
 }
 
+/// Programs that make temporary files make the directory `TMPDIR` names too.
+#[cfg(unix)]
+#[test]
+fn typecheck_makes_the_temporary_directory() {
+    let project = Project::new(&[
+        (
+            "rsvelte.config.json",
+            &typecheck_config(&rsvelte_test_harness::content_mapper()),
+        ),
+        ("tsconfig.json", r#"{"include":["src"]}"#),
+        (
+            "src/App.svelte",
+            "<script lang=\"ts\">let n: number = 's';</script>{n}\n",
+        ),
+    ]);
+    let output = Command::new(env!("CARGO_BIN_EXE_rsvelte"))
+        .current_dir(&project.0)
+        .env("TMPDIR", project.0.join("not/yet"))
+        .arg("typecheck")
+        .output()
+        .expect("run CLI");
+    let found = text(&output.stdout);
+    assert!(found.contains("TS2322"), "{found}{}", text(&output.stderr));
+}
+
 #[test]
 fn typecheck_without_a_checker_says_what_to_install() {
     let project = Project::new(&[("tsconfig.json", "{}"), ("a.ts", "export {};\n")]);

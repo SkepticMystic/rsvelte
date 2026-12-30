@@ -49,7 +49,17 @@ pub(crate) fn check(
     if !project.problems.is_empty() {
         return Ok(Checked::Problems(project.problems));
     }
-    let documents = (project.files.into_iter())
+    check_files(reg, project.files, tasks, open).map(Checked::Files)
+}
+
+/// Checks `files`, those of the project the tasks check, as [`check`] does.
+pub(crate) fn check_files(
+    reg: &Registry,
+    files: Vec<PathBuf>,
+    tasks: &[&str],
+    open: &dyn Fn(&Path) -> Option<String>,
+) -> Result<Vec<(Document, DocumentResult)>, String> {
+    let documents = (files.into_iter())
         .map(|path| match open(&path) {
             // A file the tasks replace, such as the svelte package's types, keeps its replacement.
             Some(text) if !replaced(reg, &path, tasks) => files::document(path, text),
@@ -63,7 +73,7 @@ pub(crate) fn check(
     };
     let results = pipeline::run_per_document(reg, &documents, &options, &|_| None)
         .map_err(|e| e.to_string())?;
-    Ok(Checked::Files(documents.into_iter().zip(results).collect()))
+    Ok(documents.into_iter().zip(results).collect())
 }
 
 fn replaced(reg: &Registry, path: &Path, tasks: &[&str]) -> bool {
