@@ -372,6 +372,38 @@ fn lint_gives_a_built_in_rule_its_options_in_a_component() {
     );
 }
 
+/// One host lints every file, so none may get what another was configured with.
+#[test]
+fn lint_gives_each_file_the_configuration_its_overrides_make() {
+    let project = Project::new(&[
+        (
+            ".oxlintrc.json",
+            r#"{
+                "categories": { "correctness": "off" },
+                "rules": { "svelte/no-at-html-tags": "error" },
+                "overrides": [
+                    { "files": ["b/**"], "rules": { "svelte/no-at-html-tags": "off" } },
+                    { "files": ["c/**"], "rules": { "svelte/no-at-html-tags": "warn" } }
+                ]
+            }"#,
+        ),
+        ("a/A.svelte", "{@html '<b></b>'}\n"),
+        ("b/B.svelte", "{@html '<b></b>'}\n"),
+        ("c/C.svelte", "{@html '<b></b>'}\n"),
+        ("d/D.svelte", "{@html '<b></b>'}\n"),
+    ]);
+    let output = project.rsvelte(&["lint", "--threads=1", "--format=unix"]);
+    let stdout = text(&output.stdout);
+    let reported = |file: &str, level: &str| {
+        let level = format!("[{level}/");
+        (stdout.lines()).any(|line| line.contains(file) && line.contains(&level))
+    };
+    assert!(reported("A.svelte", "Error"), "{stdout}");
+    assert!(!stdout.contains("B.svelte"), "{stdout}");
+    assert!(reported("C.svelte", "Warning"), "{stdout}");
+    assert!(reported("D.svelte", "Error"), "{stdout}");
+}
+
 #[test]
 fn version_names_the_oracles_of_the_corpus_and_the_type_checker() {
     #[derive(serde::Deserialize)]
