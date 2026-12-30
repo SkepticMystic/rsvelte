@@ -2,7 +2,7 @@
 //! After a change and a pause, the folder's project is checked again, and the editor gets the
 //! errors of every file of it, as `rsvelte typecheck` prints them.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -11,6 +11,7 @@ use std::time::Duration;
 use oxc_language_server::uri_utils::{file_path_to_uri, uri_to_file_path};
 use rsvelte_kernel::diagnostics::{Diagnostic as Found, Severity};
 use tokio::sync::Notify;
+use tokio::time::timeout;
 use tower_lsp_server::gen_lsp_types::{
     Code, Diagnostic, DiagnosticSeverity, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
     DidCloseTextDocumentParams, DidOpenTextDocumentParams, DidSaveTextDocumentParams,
@@ -25,8 +26,10 @@ use super::plugins::{Current, Level, Plugins};
 use crate::commands::typecheck::{self, Checked};
 use crate::configuration;
 
-/// How long the check waits after a change, so that typing checks once, not once per key.
+/// How long nothing changes before a check, so that typing checks once, not once per key.
 const PAUSE: Duration = Duration::from_millis(200);
+/// How long after the first change a check begins, though changes go on.
+const LONGEST: Duration = Duration::from_secs(5);
 
 pub(super) struct TypeCheck {
     client: Client,
@@ -39,11 +42,19 @@ struct State {
     folders: Mutex<Vec<Folder>>,
     /// The editor's text of each open document, by the document's real path, with its URI.
     open: Mutex<HashMap<PathBuf, (Uri, String)>>,
-    /// The files that have errors in the editor now.
-    shown: Mutex<HashSet<Uri>>,
+    /// Whether the next check publishes every error again: an editor may drop some without a word,
+    /// such as those of a document that closes.
+    shows_all: AtomicBool,
     changed: Notify,
     /// The editor asked the server to shut down, so no check is wanted.
     stopped: AtomicBool,
+}
+
+impl State {
+    /// Has the next check publish every error, which it does after anything but an edit.
+    fn show_all(&self) {
+        self.shows_all.store(true, Ordering::Relaxed);
+    }
 }
 
 impl TypeCheck {
@@ -113,6 +124,7 @@ impl LanguageServer for TypeCheck {
         &self,
         DidOpenTextDocumentParams { text_document }: DidOpenTextDocumentParams,
     ) {
+        self.state.show_all();
         self.edited(&text_document.uri, Some(text_document.text));
     }
 
@@ -135,6 +147,7 @@ impl LanguageServer for TypeCheck {
     }
 
     async fn did_save(&self, _: DidSaveTextDocumentParams) {
+        self.state.show_all();
         self.state.changed.notify_one();
     }
 
@@ -142,11 +155,13 @@ impl LanguageServer for TypeCheck {
         &self,
         DidCloseTextDocumentParams { text_document }: DidCloseTextDocumentParams,
     ) {
+        self.state.show_all();
         // The file's text on the disk counts again.
         self.edited(&text_document.uri, None);
     }
 
     async fn did_change_watched_files(&self, _: DidChangeWatchedFilesParams) {
+        self.state.show_all();
         self.state.changed.notify_one();
     }
 }
@@ -154,13 +169,22 @@ impl LanguageServer for TypeCheck {
 /// Checks each folder after each change of a text or a setting, until the editor asks the server
 /// to shut down.
 async fn check_on_change(client: Client, state: Arc<State>, mut plugins: Current) {
+    // The errors of each file that has any in the editor now.
+    let mut shown: HashMap<Uri, Vec<Diagnostic>> = HashMap::new();
     while !state.stopped.load(Ordering::Relaxed) {
         tokio::select! {
             () = state.changed.notified() => {}
-            Ok(()) = plugins.changed() => {}
+            Ok(()) = plugins.changed() => state.show_all(),
         }
-        // A change in the pause joins this check.
-        tokio::time::sleep(PAUSE).await;
+        // A change in the pause joins this check, and the pause starts again.
+        let typing = async {
+            while timeout(PAUSE, state.changed.notified()).await.is_ok() {
+                if state.stopped.load(Ordering::Relaxed) {
+                    break;
+                }
+            }
+        };
+        drop(timeout(LONGEST, typing).await);
         if state.stopped.load(Ordering::Relaxed) {
             return;
         }
@@ -191,19 +215,33 @@ async fn check_on_change(client: Client, state: Arc<State>, mut plugins: Current
                 }
             }
         }
-        let cleared: Vec<Uri> = (lock(&state.shown).iter())
+        let cleared: Vec<_> = (shown.keys())
             .filter(|uri| !now.contains_key(*uri))
-            .cloned()
+            .map(|uri| (uri.clone(), Vec::new()))
             .collect();
-        *lock(&state.shown) = now.keys().cloned().collect();
-        for uri in cleared {
-            client.publish_diagnostics(uri, Vec::new(), None).await;
-        }
-        // In the same order each time, so an editor's list does not shuffle.
-        let mut now: Vec<_> = now.into_iter().collect();
-        now.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
-        for (uri, diagnostics) in now {
-            client.publish_diagnostics(uri, diagnostics, None).await;
+        // Through a link a file has another URI, which an editor may show in the same place.
+        let is_linked =
+            (lock(&state.folders).windows(2)).any(|f| f.iter().any(|f| f.given != f.real));
+        let shows_all = state.shows_all.swap(false, Ordering::Relaxed) || is_linked;
+        let open: Vec<Uri> = (lock(&state.open).values())
+            .map(|(uri, _)| uri.clone())
+            .collect();
+        // The editor still has those that are the same, which are most of a large project's,
+        // but for a document that is edited: it may drop an error with the text it marks.
+        let changed: Vec<_> = (now.iter())
+            .filter(|(uri, found)| {
+                shows_all || open.contains(uri) || shown.get(*uri) != Some(found)
+            })
+            .map(|(uri, found)| (uri.clone(), found.clone()))
+            .collect();
+        shown = now;
+        // The cleared first, since an editor may show two spellings of a file's URI in one place.
+        for mut files in [cleared, changed] {
+            // In the same order each time, so an editor's list does not shuffle.
+            files.sort_by(|(a, _), (b, _)| a.as_str().cmp(b.as_str()));
+            for (uri, diagnostics) in files {
+                client.publish_diagnostics(uri, diagnostics, None).await;
+            }
         }
     }
 }
