@@ -1,7 +1,9 @@
 //! Asks the installed TypeScript 7.1 through its API.
 
+use std::path::Path;
+
 use rsvelte_test_harness::NodePackages;
-use rsvelte_typescript_api::{DiagnosticKind, IsUnwanted, Layer, Session};
+use rsvelte_typescript_api::{DiagnosticKind, IsUnwanted, Layer, Project, Session};
 
 #[test]
 fn reports_semantic_diagnostics_with_their_chains_in_utf16() {
@@ -116,6 +118,42 @@ fn a_syntax_error_in_one_file_keeps_the_type_errors_of_another() {
     // The tsc command line reports no semantic diagnostic once any file has a syntax error.
     let semantic = codes(&mut session, DiagnosticKind::Semantic);
     assert!(semantic.contains(&(typed, 2322)), "{semantic:?}");
+}
+
+#[test]
+fn clones_ask_for_two_projects_at_once_and_each_reads_its_own_answers() {
+    let directory = rsvelte_kernel::source::paths::canonicalize(std::env::temp_dir()).unwrap();
+    let root = directory.join(format!("rsvelte-api-clones-{}", std::process::id()));
+    let (one, other) = (root.join("one.json"), root.join("other.json"));
+    let (number, text) = (root.join("number.ts"), root.join("text.ts"));
+    let config = r#"{"compilerOptions":{"strict":true},"files":["number.ts","text.ts"]}"#;
+    let layer = Layer {
+        files: [
+            (one.clone(), config.to_owned()),
+            (other.clone(), config.to_owned()),
+            (number.clone(), "export const n: number = 's';\n".to_owned()),
+            (text.clone(), "export const s: string = n;\n".to_owned()),
+        ]
+        .into(),
+        links: Vec::new(),
+    };
+    let (program, _) = NodePackages::locate().type_checker();
+    let mut session = Session::start(&program, &[], &directory).unwrap();
+    let projects = session.open(&[&one, &other], &layer).unwrap();
+    let codes = |project: &Project, file: &Path| {
+        let mut session = session.clone();
+        for _ in 0..50 {
+            let found = session
+                .diagnostics(project, DiagnosticKind::Semantic, Some(&[file]))
+                .unwrap();
+            let found: Vec<u32> = found.iter().map(|d| d.code).collect();
+            assert_eq!(found, [if file == number { 2322 } else { 2304 }]);
+        }
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| codes(&projects[0], &number));
+        scope.spawn(|| codes(&projects[1], &text));
+    });
 }
 
 #[test]

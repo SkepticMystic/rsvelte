@@ -216,6 +216,59 @@ fn typecheck_reads_a_component_of_another_package_that_imports_name() {
     }
 }
 
+/// Passes everything on to the checker after `--`, but moves a new `src/use.ts` in place once the
+/// checker has opened the project to list its files. The file keeps its older modification time.
+#[cfg(unix)]
+const SAVES: &str = "
+import { spawn } from 'node:child_process';
+import { renameSync } from 'node:fs';
+const [program, ...given] = process.argv.slice(process.argv.indexOf('--') + 1);
+const checker = spawn(program, given, { stdio: ['pipe', 'inherit', 'inherit'] });
+process.stdin.on('data', (data) => {
+	if (data.includes('parseConfigFile')) renameSync('src/use.ts.new', 'src/use.ts');
+	checker.stdin.write(data);
+});
+process.stdin.on('end', () => checker.stdin.end());
+";
+
+/// The listing knows the components that the files' imports take from other packages only for the
+/// texts it read.
+#[cfg(unix)]
+#[test]
+fn typecheck_reads_an_import_saved_after_the_listing_of_the_files() {
+    let project = linked(
+        "",
+        &[
+            (
+                "app/package.json",
+                r##"{"name":"app","type":"module","imports":{"#c":"dep/C.svelte"}}"##,
+            ),
+            ("app/src/App.svelte", "<script lang=\"ts\"></script>\n"),
+            ("app/src/use.ts", "export {};\n"),
+            (
+                "app/src/use.ts.new",
+                "import C from '#c';\nexport const c: string = C;\n",
+            ),
+            ("app/saves.mjs", SAVES),
+            ("dep/package.json", r#"{"name":"dep","type":"module"}"#),
+            ("dep/C.svelte", "<script lang=\"ts\"></script>\n"),
+        ],
+    );
+    let path = project.0.join("app/rsvelte.config.json");
+    let own = std::fs::read_to_string(&path).expect("the configuration");
+    let mut config: serde_json::Value = serde_json::from_str(&own).expect("JSON");
+    let command = &mut config["plugins"]["typescript.check"]["command"];
+    let saves = [serde_json::json!("node"), "saves.mjs".into(), "--".into()];
+    (command.as_array_mut().expect("a command")).splice(0..0, saves);
+    let typecheck = |config: &str| {
+        std::fs::write(&path, config).expect("the configuration");
+        text(&project.rsvelte_in("app", &["typecheck"]).stdout)
+    };
+    let report = typecheck(&config.to_string());
+    assert!(report.contains("use.ts(2,14): error TS2322"), "{report}");
+    assert_eq!(report, typecheck(&own));
+}
+
 /// `imports` of two packages under one tsconfig can give a specifier different files.
 #[test]
 fn typecheck_keeps_what_a_specifier_means_in_each_package() {

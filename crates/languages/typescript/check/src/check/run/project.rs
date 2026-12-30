@@ -6,7 +6,7 @@
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::SystemTime;
 
 use rsvelte_kernel::computation::registry::Project;
 use rsvelte_kernel::diagnostics::Diagnostic;
@@ -79,9 +79,9 @@ fn root_files(
     // of its own costs as much as the first.
     let check_path = root.join(OVERLAY_CONFIG);
     layer.files.insert(check_path.clone(), check_config(config));
-    // In the directory the check's processes run in, since the check goes on in this one.
+    let started = SystemTime::now();
+    // In the directory the check runs in, since the check goes on in this process.
     let mut session = tsc.session(root)?;
-    let opening = Instant::now();
     // One snapshot holds both projects.
     let configs = [overlay_path.as_path(), &check_path];
     let opened = declared::open(
@@ -102,7 +102,6 @@ fn root_files(
     };
     let (opened, _) = package_imports::open(&mut session, &configs, &mut layer, opened, &reading)?;
     let mut projects = opened.into_iter();
-    let open = opening.elapsed();
     let (Some(project), Some(check)) = (projects.next(), projects.next()) else {
         return Err("the checker opened no project".to_owned());
     };
@@ -118,7 +117,7 @@ fn root_files(
         .map(|error| problem(error, config))
         .collect::<Result<_, _>>()?;
     // As svelte-check, a tsconfig with errors is reported instead of its program.
-    let (files, base) = if problems.is_empty() {
+    let (files, known) = if problems.is_empty() {
         let program = session.source_file_names(&project)?;
         let roots: HashSet<&Path> = project.root_files.iter().map(PathBuf::as_path).collect();
         let files = (program.iter())
@@ -127,21 +126,23 @@ fn root_files(
             .filter(|file| roots.contains(file.as_path()) || !reads_declaration(file, languages))
             .filter(|file| !declared::is_source(file))
             .collect();
-        (files, own_project(program, &check, languages))
+        // The check maps no language without an env, so it selects none of its files.
+        let known = match own_project(program, &check, languages) {
+            Some(base) => Some(Known::Base(base, check)),
+            None if languages.iter().all(|language| language.env.is_some()) => {
+                Some(Known::Selection(project, started))
+            }
+            None => {
+                session.release(project.snapshot)?;
+                None
+            }
+        };
+        (files, known)
     } else {
+        session.release(project.snapshot)?;
         (Vec::new(), None)
     };
-    // The check reads the project only where the listing knows the tsconfig's own.
-    let check = base.is_some().then_some(check);
-    if check.is_none() {
-        session.release(project.snapshot)?;
-    }
-    let listed = Listed {
-        session,
-        open,
-        base,
-        check,
-    };
+    let listed = Listed { session, known };
     *tsc.listed
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(listed);
@@ -193,22 +194,27 @@ fn overlay_config(
     w.finish()
 }
 
-/// What listing a project's files leaves for its check: the checker's process, how long it took
-/// to open the project, and, where the listing already knows them, what the check reads of the
-/// project its tsconfig describes and the project the check checks where it adds nothing.
+/// What listing a project's files leaves for its check: the checker's process, and what it knows
+/// of the project, unless its tsconfig has errors.
 pub(crate) struct Listed {
     pub(super) session: Lent,
-    pub(super) open: Duration,
-    pub(super) base: Option<BaseProject>,
-    pub(super) check: Option<rsvelte_typescript_api::Project>,
+    pub(super) known: Option<Known>,
+}
+
+/// What the listing knows of the project its tsconfig describes.
+pub(super) enum Known {
+    /// Where it holds no file of a mapped language: all the check reads of it, and the project
+    /// the check checks where it adds nothing.
+    Base(BaseProject, rsvelte_typescript_api::Project),
+    /// The project with the files of the mapped languages, each as an editor projects it, and when
+    /// the checker began to read them.
+    Selection(rsvelte_typescript_api::Project, SystemTime),
 }
 
 impl std::fmt::Debug for Listed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Listed")
             .field("session", &self.session)
-            .field("open", &self.open)
-            .field("check", &self.check)
             .finish_non_exhaustive()
     }
 }
@@ -239,6 +245,7 @@ fn own_project(
         selected: Selected {
             reached,
             external: HashSet::new(),
+            listed: false,
         },
         modules: None,
     })

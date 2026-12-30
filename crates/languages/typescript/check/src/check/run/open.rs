@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use rsvelte_typescript_api::{DiagnosticKind, Project, Session};
+use rsvelte_typescript_api::{DiagnosticKind, Layer, Project, Session};
 
 use super::mapped::{Faces, write_store};
 use super::{CheckRequest, Report, TemporaryDirectory, path_index, shares};
@@ -25,6 +25,21 @@ pub(super) struct OpenProject {
 }
 
 impl OpenProject {
+    pub(super) fn new(
+        project: Project,
+        support: TemporaryDirectory,
+        (store, root): (PathBuf, &Path),
+        layer: Layer,
+    ) -> Self {
+        Self {
+            project,
+            support,
+            store,
+            root: root.to_owned(),
+            texts: layer.files,
+        }
+    }
+
     /// What `req`, some documents of the project, finds in it.
     ///
     /// # Errors

@@ -18,7 +18,7 @@ impl Project {
         self.check_in(None)
     }
 
-    /// [`Self::check`] with `processes` checker processes, or as many as rsvelte chooses.
+    /// [`Self::check`] with the `processes` option, or as many threads as rsvelte chooses.
     fn check_in(&self, processes: Option<usize>) -> Vec<String> {
         let mut found: Vec<String> = self
             .findings(processes)
@@ -34,7 +34,7 @@ impl Project {
         self.findings_with(processes, None, true)
     }
 
-    /// [`Self::findings`], with every request to a checker process appended to `log`, and the
+    /// [`Self::findings`], with every request to the checker appended to `log`, and the
     /// svelte check configured where `svelte` says.
     fn findings_with(
         &self,
@@ -96,6 +96,9 @@ impl Project {
         found
     }
 }
+
+const SOURCES: &str = r#"{"compilerOptions":{"module":"esnext","moduleResolution":"bundler",
+    "allowJs":true,"strict":true,"noEmit":true,"skipLibCheck":true,"types":[]},"include":["src"]}"#;
 
 const NODENEXT: &str = r#"{"compilerOptions":{"module":"nodenext","moduleResolution":"nodenext",
 "strict":true,"skipLibCheck":true,"noEmit":true,"types":[]},"include":["src"]}"#;
@@ -270,7 +273,7 @@ fn a_stylesheet_custom_property_given_to_a_component_is_not_a_prop() {
 }
 
 #[test]
-fn checker_processes_that_share_the_documents_report_each_finding_once() {
+fn threads_that_share_the_documents_report_each_finding_once() {
     let wrong =
         |n: u32| format!("<script lang=\"ts\">\n\tconst wrong: number = '{n}';\n</script>\n");
     let components: Vec<(String, String)> = (0..5)
@@ -287,6 +290,41 @@ fn checker_processes_that_share_the_documents_report_each_finding_once() {
     assert_eq!(one.len(), 6, "{one:?}");
     assert_eq!(project.check_in(Some(3)), one);
     assert_eq!(project.check_in(Some(9)), one);
+}
+
+#[cfg(unix)]
+#[test]
+fn threads_that_share_the_documents_ask_one_checker_process() {
+    let project = Project::new(&[
+        ("src/a.ts", "export const wrong: number = 'a';\n"),
+        ("src/b.ts", "export const wrong: number = 'b';\n"),
+        ("src/C.svelte", "<p>c</p>\n"),
+        ("tsconfig.json", NODENEXT),
+    ]);
+    let log = project.0.join("requests");
+    let found = project.findings_with(Some(3), Some(&log), true);
+    assert_eq!(found.len(), 2, "{found:?}");
+    let requests = String::from_utf8(std::fs::read(&log).expect("the requests")).expect("UTF-8");
+    assert_eq!(requests.matches(r#""method":"initialize""#).count(), 1);
+    assert!(requests.contains(".rsvelte..rsvelte.tsconfig.json"));
+}
+
+#[test]
+fn a_finding_that_names_the_tsconfig_reads_the_same_from_every_thread() {
+    let source = |n: u32| (format!("src/{n}.ts"), format!("import '../beside/{n}';\n"));
+    let beside = |n: u32| (format!("beside/{n}.ts"), "export {};\n".to_owned());
+    let mut files: Vec<_> = (0..8).flat_map(|n| [source(n), beside(n)]).collect();
+    let config = r#"{"compilerOptions":{"composite":true,"types":[]},"include":["src"]}"#;
+    files.push(("tsconfig.json".to_owned(), config.to_owned()));
+    let files: Vec<_> = files.iter().map(|(p, t)| (&**p, &**t)).collect();
+    let project = Project::new(&files);
+    let one = project.findings(Some(1));
+    // "File '{0}' is not listed within the file list of project '{1}'."
+    let named = |(_, code, message): &(String, serde_json::Value, String)| {
+        code == 6307 && message.contains("project 'tsconfig.json'")
+    };
+    assert!(one.len() == 8 && one.iter().all(named), "{one:?}");
+    assert_eq!(project.findings(Some(3)), one);
 }
 
 #[test]
@@ -314,7 +352,7 @@ fn a_sveltekit_route_file_is_typed_as_svelte_check_types_it() {
         ),
     ]);
     // svelte-check 4.7.6 reports only the route without generated types, at the type it inserts.
-    // One process, so the one that listed the files checks each: no helper hides the insertion.
+    // One thread, so the project that listed the files checks each: no copy hides the insertion.
     let found = project.findings(Some(1));
     assert_eq!(found.len(), 1, "{found:?}");
     let (file, code, message) = &found[0];
@@ -440,6 +478,31 @@ fn a_javascript_component_reads_its_generics_and_hides_their_findings() {
     );
 }
 
+/// How often a check of `project` opens a snapshot, with its findings; `svelte` as in
+/// [`Project::findings_with`].
+#[cfg(unix)]
+fn snapshots(project: &Project, svelte: bool) -> (usize, Vec<String>) {
+    let log = project.0.join("requests");
+    let found = (project.findings_with(None, Some(&log), svelte).into_iter())
+        .map(|(file, code, _)| format!("{file} TS{code}"))
+        .collect();
+    let requests = String::from_utf8(std::fs::read(&log).expect("the requests")).expect("UTF-8");
+    let count = requests.matches(r#""method":"createSnapshot""#).count();
+    (count, found)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_check_reads_what_the_project_selects_from_the_listing_of_its_files() {
+    let typed = "<script lang=\"ts\">\n\tconst wrong: string = 1;\n</script>\n{wrong}\n";
+    let found = vec!["src/App.svelte TS2322".to_owned()];
+    let typed = [("tsconfig.json", SOURCES), ("src/App.svelte", typed)];
+    assert_eq!(snapshots(&Project::new(&typed), true), (2, found.clone()));
+    // A component that may be JavaScript takes one more, to ask what the options make of it.
+    let plain = Project::new(&[typed[0], typed[1], ("src/Plain.svelte", "<p>p</p>\n")]);
+    assert_eq!(snapshots(&plain, true), (3, found));
+}
+
 #[cfg(unix)]
 #[test]
 fn a_check_that_adds_nothing_to_the_project_checks_in_the_snapshot_that_lists_its_files() {
@@ -452,16 +515,9 @@ fn a_check_that_adds_nothing_to_the_project_checks_in_the_snapshot_that_lists_it
             "import { wrong } from './a.js';\nexport const right: string = wrong;\n",
         ),
     ]);
-    let log = project.0.join("requests");
     // svelte-check adds its shims to a project without components, so only a check without the
     // svelte check adds nothing.
-    let found: Vec<_> = (project.findings_with(None, Some(&log), false).into_iter())
-        .map(|(file, code, _)| format!("{file} TS{code}"))
-        .collect();
+    let (count, found) = snapshots(&project, false);
     assert_eq!(found, ["src/a.ts TS2322", "src/b.ts TS2322"]);
-    let requests = std::fs::read(&log).expect("the checker's requests");
-    let snapshots = (requests.windows(b"createSnapshot".len()))
-        .filter(|window| *window == b"createSnapshot")
-        .count();
-    assert_eq!(snapshots, 1);
+    assert_eq!(count, 1);
 }

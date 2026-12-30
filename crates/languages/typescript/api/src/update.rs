@@ -52,18 +52,17 @@ impl Session {
             .end_object()
             .end_object();
         let method = "updateSnapshot";
-        let response = self.request(method, w.finish().as_bytes())?;
+        let response = self.request(method, &w.finish())?;
         let updated: Snapshot = self.decode(method, &response)?;
-        let id = match updated.projects.as_slice() {
-            [] => project.id.clone(),
-            [updated] => (updated.id())
-                .ok_or_else(|| format!("{}: `{method}` named no handle or id", self.program))?,
-            _ => {
-                return Err(format!(
-                    "{}: `{method}` changed other projects",
-                    self.program
-                ));
-            }
+        // A project that does not change keeps its name.
+        let updated_project =
+            (updated.projects.iter()).find(|updated| updated.config_file_name == project.config);
+        let id = match updated_project {
+            None => project.id.clone(),
+            Some(updated) => updated.id().ok_or_else(|| {
+                let program = &self.process.program;
+                format!("{program}: `{method}` named no handle or id")
+            })?,
         };
         self.held.push(updated.snapshot);
         Ok(Project {

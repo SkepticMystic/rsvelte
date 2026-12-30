@@ -37,6 +37,68 @@ pub(crate) struct BaseProject {
     pub(super) modules: Option<Modules>,
 }
 
+/// The project of the tsconfig `base`, as the listing opened it in `project`. `None` where it
+/// takes the documents' own projections to tell: where TypeScript may read a component as untyped
+/// JavaScript, by the modules that the imports of the others name.
+pub(super) fn listed_project(
+    session: &mut Session,
+    base: &Path,
+    req: &CheckRequest<'_>,
+    overlay: &Path,
+    javascript: &HashSet<PathBuf>,
+    project: Project,
+    layer: &Layer,
+) -> Result<Option<BaseProject>, String> {
+    let selected = Selected {
+        listed: true,
+        ..selection::selected(session, &project, None)?
+    };
+    let unselected = javascript
+        .iter()
+        .any(|path| selected.reached.contains(path))
+        || !untyped::packaged(req, &selected.reached, javascript).is_empty();
+    // The source of a component that is no document is only in the listing's own layer.
+    let unread = (project.root_files.iter())
+        .any(|root| declared::is_source(root) && !layer.files.contains_key(root));
+    if unselected || unread {
+        return Ok(None);
+    }
+    let (untyped, reports_untyped) = if javascript.is_empty() {
+        (UntypedJavaScript::None, false)
+    } else {
+        probed(session, base, overlay)?
+    };
+    Ok((untyped != UntypedJavaScript::All).then(|| BaseProject {
+        roots: project.root_files,
+        paths: project.paths,
+        untyped,
+        reports_untyped,
+        node_resolution: project.node_resolution,
+        selected,
+        ..BaseProject::default()
+    }))
+}
+
+/// What the probes say in a snapshot of their own.
+fn probed(
+    session: &mut Session,
+    base: &Path,
+    overlay: &Path,
+) -> Result<(UntypedJavaScript, bool), String> {
+    let root = base.parent().ok_or("a tsconfig has a directory")?;
+    let probe = untyped::probe(root, overlay, base);
+    let config = probe[5].0.clone();
+    let layer = Layer {
+        files: probe.into(),
+        links: Vec::new(),
+    };
+    let opened = session.open(&[config.as_path()], &layer)?;
+    let probe = opened.first().ok_or("the checker opened no probe")?;
+    let untyped = untyped::reported(session, probe, overlay)?;
+    session.release(probe.snapshot)?;
+    Ok(untyped)
+}
+
 /// The project of the tsconfig `base`, whose `javascript` documents a search of `node_modules`
 /// may find.
 pub(super) fn base_project(
@@ -82,14 +144,7 @@ pub(super) fn base_project(
     let packaged = untyped::packaged(req, &selected.reached, javascript);
     // The probe is opened only where a JavaScript file may be imported.
     let (untyped, reports_untyped) = if probe.is_none() && !packaged.is_empty() {
-        let probe = untyped::probe(root, overlay, base);
-        let config = probe[5].0.clone();
-        layer.files.extend(probe);
-        let opened = session.open(&[config.as_path()], layer)?;
-        let probe = opened.first().ok_or("the checker opened no probe")?;
-        let untyped = untyped::reported(session, probe, overlay)?;
-        session.release(probe.snapshot)?;
-        untyped
+        probed(session, base, overlay)?
     } else {
         (untyped, reports_untyped)
     };

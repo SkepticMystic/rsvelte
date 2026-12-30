@@ -69,7 +69,7 @@ impl Session {
         }
         w.end_array().end_object();
         let method = "getSymbolsAtPositions";
-        let response = self.request(method, w.finish().as_bytes())?;
+        let response = self.request(method, &w.finish())?;
         let symbols: Vec<Option<SymbolResponse>> = self.decode(method, &response)?;
         Ok(symbols
             .iter()

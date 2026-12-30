@@ -15,6 +15,7 @@ fn empty(env: &TypeScriptEnv) -> CheckRequest<'_> {
         stand_ins: Vec::new(),
         imports: Vec::new(),
         on_disk: Vec::new(),
+        saved: true,
     }
 }
 
@@ -39,7 +40,7 @@ fn the_type_checker_gets_its_own_arguments_before_the_contract() {
     let tsc = shell(r#"printf '%s|' "$@"; exit 1"#, &["launcher.js"]);
     let error = tsc.check(&empty(&TypeScriptEnv::default())).unwrap_err();
     assert!(
-        error.contains("launcher.js|--api|--cwd|") && error.contains("|--runExternalCode|"),
+        error.contains("launcher.js|--api|--async|--cwd|") && error.contains("|--runExternalCode|"),
         "{error}"
     );
 }

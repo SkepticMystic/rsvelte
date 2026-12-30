@@ -24,8 +24,8 @@ pub struct Tsc {
     pub checker: TypeChecker,
     /// The project's tsconfig.json; the check extends it.
     pub tsconfig: Option<PathBuf>,
-    /// How many checker processes share the documents. The checker's API checks with one
-    /// thread, so by default a check that takes long enough takes more processes.
+    /// How many threads share the documents. The checker checks a project with one thread, so
+    /// each asks for a copy of the project of its own.
     pub processes: Option<std::num::NonZeroUsize>,
     /// What listing the project's files leaves for its check, which every clone shares.
     listed: Arc<std::sync::Mutex<Option<run::Listed>>>,
@@ -528,6 +528,7 @@ fn check_projected(
                 d.on_disk && read
             })
             .collect(),
+        saved: docs.iter().all(|d| d.on_disk),
     };
     let report = match tsc.check(&req) {
         Ok(report) => report,

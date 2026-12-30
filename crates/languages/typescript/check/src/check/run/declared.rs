@@ -19,14 +19,13 @@ pub(super) fn is_source(path: &Path) -> bool {
     (path.file_name()).is_some_and(|name| name.to_string_lossy().starts_with(PREFIX))
 }
 
-/// `message` with each [`source_path`] in it as the path of its component.
-pub(super) fn own_paths(message: String) -> String {
+/// `message` with each path in it that [`source_path`] made, once or more, as the first one.
+pub(super) fn own_paths(mut message: String) -> String {
     let source = format!("/{PREFIX}");
-    if message.contains(&source) {
-        message.replace(&source, "/")
-    } else {
-        message
+    while message.contains(&source) {
+        message = message.replace(&source, "/");
     }
+    message
 }
 
 /// Opens `configs` in one snapshot. Where the project of the first selects components that

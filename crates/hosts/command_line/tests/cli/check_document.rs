@@ -60,3 +60,24 @@ fn check_document_rejects_a_file_the_project_does_not_select() {
         .unwrap_err();
     assert_eq!(error, "Outside.svelte: the project does not select it");
 }
+
+/// The disk holds no such import, so the listing of the project's files does not reach it.
+#[test]
+fn check_document_reads_an_import_that_only_the_given_text_has() {
+    let project = project(RIGHT);
+    let directory = project.0.join("");
+    let untyped = "<script>\n\texport let a;\n</script>\n{a}\n";
+    let package = project.0.join("node_modules/pkg");
+    std::fs::create_dir_all(&package).expect("package");
+    std::fs::write(package.join("package.json"), r#"{"name":"pkg"}"#).expect("manifest");
+    std::fs::write(package.join("C.svelte"), untyped).expect("component");
+    let importing =
+        "<script lang=\"ts\">\n\timport C from 'pkg/C.svelte';\n</script>\n<C a=\"\" />\n";
+    let checked = |text: &str| {
+        rsvelte_command_line::check_document(&directory, "src/App.svelte", text).expect("checked")
+    };
+    let given = checked(importing);
+    assert!(given.contains("TS7016"), "{given}");
+    std::fs::write(project.0.join("src/App.svelte"), importing).expect("component");
+    assert_eq!(given, checked(importing));
+}
